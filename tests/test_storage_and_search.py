@@ -1,5 +1,7 @@
 """Comprehensive unit tests for storage, vector math, search pipeline, and deck operations."""
 
+from __future__ import annotations
+
 import os
 import subprocess
 import sys
