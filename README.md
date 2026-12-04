@@ -1,6 +1,6 @@
-# AnkiSmartSearch (`AnkiHubSearcher`) 🩺🧠
+# Smart Search (`anki-SmartSearch`) 🩺🧠
 
-**AnkiSmartSearch** is an AI-powered Anki desktop add-on designed for medical students who study from **Italian lecture notes/transcripts** while using comprehensive English pre-made decks such as **AnKing Step Deck v12** and **Mastering Radiology**.
+**Smart Search** is an AI-powered Anki desktop add-on designed for medical students who study from **Italian lecture notes/transcripts** while using comprehensive English pre-made decks such as **AnKing Step Deck v12** and **Mastering Radiology**.
 
 Paste your Italian lecture unit (or an entire Markdown document with multiple units), and the add-on automatically decomposes the clinical concepts, bridges language and eponym gaps (`NALP3` → `NLRP3 inflammasome`, `pirofosfato di calcio` → `CPPD / pseudogout`), unsuspends the relevant flashcards, and places them into a **Filtered Deck ("Review Limbo")** ready for study.
 
@@ -43,27 +43,29 @@ Paste your Italian lecture unit (or an entire Markdown document with multiple un
 
 ## 📦 Installation
 
-### Option A: Install from Release `.ankiaddon`
-1. Download the latest **`AnkiHubSearcher.ankiaddon`** (or `dist/AnkiHubSearcher-v0.6.1.ankiaddon`) from the [Releases page](https://github.com/atturk/AnkiSmartSearch/releases).
-2. In Anki, go to **Tools → Add-ons → Install from file...** and select the `.ankiaddon` file.
-3. Restart Anki and open **Tools → AnkiHub Smart Searcher...** (`Ctrl+Shift+F` / `Cmd+Shift+F`).
+### Option A: Install from AnkiWeb or Release `.ankiaddon`
+1. Install via **AnkiWeb** (updates are delivered natively through Anki's built-in add-on manager), or download **`SmartSearch.ankiaddon`** from the [Releases page](https://github.com/atturk/anki-SmartSearch/releases).
+2. If installing manually in Anki, go to **Tools → Add-ons → Install from file...** and select `SmartSearch.ankiaddon`.
+3. Restart Anki and open **Tools → Smart Search** (`Ctrl+Shift+F` / `Cmd+Shift+F`).
 
 ### Option B: Development Symlink
 ```bash
-git clone https://github.com/atturk/AnkiSmartSearch.git
-ln -s "$(pwd)/AnkiSmartSearch/src/ankihub_searcher" "$HOME/Library/Application Support/Anki2/addons21/ankihub_searcher"
+git clone https://github.com/atturk/anki-SmartSearch.git
+ln -s "$(pwd)/anki-SmartSearch/src/ankihub_searcher" "$HOME/Library/Application Support/Anki2/addons21/ankihub_searcher"
 ```
 
 ---
 
 ## 🛠️ Building & Versioning
 
-Use `scripts/build_addon.py` to run the test suite, bump versions, and build the `.ankiaddon` packages:
+GitHub Actions automatically runs the unit test suite on every push/PR and builds + attaches **`SmartSearch.ankiaddon`** on every version tag (`v*`).
+
+You can also use `scripts/build_addon.py` locally to run the test suite, bump versions, and build `dist/SmartSearch.ankiaddon`:
 
 ```bash
-# Run tests and build current version
+# Run tests and build current version -> dist/SmartSearch.ankiaddon
 python3 scripts/build_addon.py
 
 # Bump version and build
-python3 scripts/build_addon.py --set-version 0.2.0
+python3 scripts/build_addon.py --set-version 0.6.2
 ```

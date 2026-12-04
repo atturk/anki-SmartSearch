@@ -43,6 +43,29 @@ from ankihub_searcher.storage import (
     pack_vector,
     unpack_vector,
 )
+
+_MODULE_LOG_TMPDIR = None
+_MODULE_LOG_PATH = None
+
+
+def setUpModule():
+    global _MODULE_LOG_TMPDIR, _MODULE_LOG_PATH
+    from ankihub_searcher.debug_log import configure_log_file
+
+    _MODULE_LOG_TMPDIR = tempfile.TemporaryDirectory()
+    _MODULE_LOG_PATH = os.path.join(_MODULE_LOG_TMPDIR.name, "test_module_smart_search.log")
+    configure_log_file(_MODULE_LOG_PATH)
+
+
+def tearDownModule():
+    global _MODULE_LOG_TMPDIR, _MODULE_LOG_PATH
+    from ankihub_searcher.debug_log import configure_log_file
+
+    configure_log_file(None)
+    if _MODULE_LOG_TMPDIR is not None:
+        _MODULE_LOG_TMPDIR.cleanup()
+        _MODULE_LOG_TMPDIR = None
+        _MODULE_LOG_PATH = None
 from ankihub_searcher.text_utils import LectureUnit
 from ankihub_searcher.ui.main_dialog import CoverageDetailDialog, compute_coverage_stats
 
@@ -2555,8 +2578,8 @@ I should decompose this into atomic concepts.
         self.assertEqual(len(browser.form.menubar.menus), 1)
         menu = browser.form.menubar.menus[0]
         self.assertEqual(menu.title, "Smart Search")
-        # 8 top-level actions (Nuova ricerca, Cerca con query, Trova simili stessa finestra, Trova simili nuova finestra, Cronologia, Indicizzazione, Impostazioni, Aggiornamenti) + 1 submenu
-        self.assertEqual(len(menu.actions), 8)
+        # 7 top-level actions (Nuova ricerca, Cerca con query, Trova simili stessa finestra, Trova simili nuova finestra, Cronologia, Indicizzazione, Impostazioni) + 1 submenu
+        self.assertEqual(len(menu.actions), 7)
         self.assertEqual(len(menu.submenus), 1)
         self.assertEqual(menu.submenus[0].title, "Trova carte simili per criterio")
         self.assertEqual(len(menu.submenus[0].actions), 6)
@@ -2568,7 +2591,6 @@ I should decompose this into atomic concepts.
         act_history = menu.actions[4]
         act_index = menu.actions[5]
         act_settings = menu.actions[6]
-        act_updates = menu.actions[7]
 
         self.assertEqual(act_new.text, "Nuova ricerca…")
         self.assertEqual(act_new.shortcut, "Ctrl+Shift+F")
@@ -2582,7 +2604,6 @@ I should decompose this into atomic concepts.
         self.assertEqual(act_history.text, "Cronologia")
         self.assertEqual(act_index.text, "Indicizzazione")
         self.assertEqual(act_settings.text, "Impostazioni")
-        self.assertEqual(act_updates.text, "Verifica aggiornamenti")
 
         # Initial selection is empty -> similar actions disabled
         self.assertFalse(act_similar_same.enabled)
@@ -3071,7 +3092,7 @@ print("__JSON_RESULT__" + json.dumps(output))
         mw_menu = MockMenu("Smart Search")
         acts_mw = populate_smart_search_menu(mw_menu, parent_window=None, browser=None)
 
-        self.assertEqual(len(mw_menu.actions), 7)
+        self.assertEqual(len(mw_menu.actions), 6)
         expected_labels = [
             "Nuova ricerca…",
             "Cerca con la query corrente…",
@@ -3079,7 +3100,6 @@ print("__JSON_RESULT__" + json.dumps(output))
             "Cronologia",
             "Indicizzazione",
             "Impostazioni",
-            "Verifica aggiornamenti",
         ]
         actual_labels = [a.text for a in mw_menu.actions]
         self.assertEqual(actual_labels, expected_labels)
@@ -3091,7 +3111,7 @@ print("__JSON_RESULT__" + json.dumps(output))
         self.assertTrue(acts_mw["history"].enabled)
         self.assertTrue(acts_mw["index"].enabled)
         self.assertTrue(acts_mw["settings"].enabled)
-        self.assertTrue(acts_mw["updates"].enabled)
+        self.assertNotIn("updates", acts_mw)
 
         # 2. Browser window menu (browser with selection)
         class FakeBrowser:
@@ -3110,9 +3130,9 @@ print("__JSON_RESULT__" + json.dumps(output))
             "Cronologia",
             "Indicizzazione",
             "Impostazioni",
-            "Verifica aggiornamenti",
         ]
         self.assertEqual([a.text for a in b_menu.actions], expected_browser_labels)
+        self.assertNotIn("updates", acts_b)
         self.assertTrue(acts_b["new_search"].enabled)
         self.assertTrue(acts_b["search_current"].enabled)
         self.assertTrue(acts_b["find_similar_same"].enabled)
@@ -4412,7 +4432,7 @@ class TestV061BackgroundAndDebugLog(unittest.TestCase):
         from ankihub_searcher.ui.main_dialog import _active_background_searches
 
         _active_background_searches.clear()
-        configure_log_file(None)
+        configure_log_file(_MODULE_LOG_PATH)
         self.tmp_dir.cleanup()
 
     def test_debug_log_write_read_clear_and_no_api_key_leak(self):
@@ -4437,7 +4457,7 @@ class TestV061BackgroundAndDebugLog(unittest.TestCase):
             log_error("unit_test", "Captured failure", exc)
 
         # Verify OpenAICompatibleClient logs request without leaking api_key
-        secret_key = "sk-secret-do-not-log-12345"
+        secret_key = "dummy-test-api-key-redaction-12345"
         client = OpenAICompatibleClient()
         mock_resp = io.BytesIO(
             json.dumps(

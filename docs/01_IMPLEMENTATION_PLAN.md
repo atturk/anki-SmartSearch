@@ -3,7 +3,7 @@
 > **Instructions for Executor LLM:**
 > Read `docs/00_ARCHITECTURE_AND_SPECS.md` first. Implement the project strictly following the phases below. All code must be compatible with **Python 3.9–3.12+** and **Anki (PyQt6 / `aqt`)** with **zero external `pip` dependencies** (use standard library `urllib.request`, `sqlite3`, `json`, `struct`, `math`, `re`, `html`, `hashlib`, `concurrent.futures`, and optional `numpy` with a pure-Python fallback).
 >
-> **CRITICAL SAFETY RULE:** Never mutate the live Anki collection on port `3343` during automated tests. Any test talking to `127.0.0.1:3343` must strictly use read-only actions (`version`, `deckNamesAndIds`, `modelNamesAndIds`, `findNotes`, `findCards`, `notesInfo`). Unit tests for `storage.py`, `text_utils.py`, `search_pipeline.py`, and `deck_ops.py` must use temporary SQLite databases and mocked `mw.col` objects.
+> **CRITICAL SAFETY RULE:** Never mutate a live Anki collection during automated tests. Any test talking to AnkiConnect must strictly use read-only actions (`version`, `deckNamesAndIds`, `modelNamesAndIds`, `findNotes`, `findCards`, `notesInfo`). Unit tests for `storage.py`, `text_utils.py`, `search_pipeline.py`, and `deck_ops.py` must use temporary SQLite databases and mocked `mw.col` objects.
 
 ---
 

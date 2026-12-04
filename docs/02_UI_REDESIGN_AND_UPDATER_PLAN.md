@@ -1,5 +1,7 @@
 # Smart Search (v0.2.0) — Minimal UI Redesign, Submenus, Browser Integration & GitHub Auto-Updater Plan
 
+> **Historical Note:** The in-app GitHub Auto-Updater (`updater.py`) planned in Section 4 was completely removed in **v0.6.2** because add-on updates are distributed via AnkiWeb and releases are built automatically on `atturk/anki-SmartSearch` as a single `SmartSearch.ankiaddon` asset.
+
 > **Instructions for Executor LLM:**
 > Read this specification carefully and implement all changes across the repository. Run the unit test suite (`python3 -m unittest discover -s tests -v`) at the end and ensure 100% of tests pass.
 
@@ -17,7 +19,7 @@
    - Default database file in `user_files/` is now `smart_search.db`.
    - In `SearchDatabase.__init__`, if `db_path is None`:
      - Check if `user_files/smart_search.db` exists.
-     - If it does **not** exist, check if legacy `user_files/ankihub_searcher.db` exists; if so, automatically rename `ankihub_searcher.db` (and any `-wal`/`-shm` files, or checkpoint first) to `smart_search.db` so the user's existing 305 MB embedding index is preserved without re-indexing!
+     - If it does **not** exist, check if legacy `user_files/ankihub_searcher.db` exists; if so, automatically rename `ankihub_searcher.db` (and any `-wal`/`-shm` files, or checkpoint first) to `smart_search.db` so any existing embedding index is preserved without re-indexing!
 
 ---
 
@@ -133,9 +135,9 @@ When `SearchBatchWorker` finishes successfully (`status == "done"`):
 
 ## 4. GitHub Auto-Updater (`src/ankihub_searcher/updater.py`)
 Create a new module `src/ankihub_searcher/updater.py` using only standard library (`urllib.request`, `json`, `zipfile`, `tempfile`, `os`, `shutil`):
-1. **Repository Constant:** `GITHUB_REPO = "atturk/AnkiSmartSearch"`
+1. **Repository Constant:** `GITHUB_REPO = "atturk/anki-SmartSearch"`
 2. **`check_for_updates(current_version: str) -> dict`:**
-   - Calls `GET https://api.github.com/repos/atturk/AnkiSmartSearch/releases/latest` (with `User-Agent: AnkiSmartSearch-Updater`).
+   - Calls `GET https://api.github.com/repos/atturk/anki-SmartSearch/releases/latest` (with `User-Agent: SmartSearch-Updater`).
    - Extracts `tag_name` (strips leading `"v"`, e.g. `"0.2.0"`), `html_url`, `body` (release notes), and finds the `.ankiaddon` asset download URL (`browser_download_url` for asset ending with `.ankiaddon`).
    - Compares semantic version tuples `tuple(int(x) for x in tag.split(".")) > tuple(int(x) for x in current_version.split("."))`.
    - Returns `{"update_available": bool, "latest_version": str, "current_version": str, "download_url": str, "release_notes": str}`.

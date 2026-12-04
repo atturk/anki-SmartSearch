@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import MagicMock, patch
@@ -11,6 +12,26 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from ankihub_searcher import browser_menu, browser_windows
+
+_MODULE_LOG_TMPDIR = None
+
+
+def setUpModule():
+    global _MODULE_LOG_TMPDIR
+    from ankihub_searcher.debug_log import configure_log_file
+
+    _MODULE_LOG_TMPDIR = tempfile.TemporaryDirectory()
+    configure_log_file(os.path.join(_MODULE_LOG_TMPDIR.name, "test_bw_smart_search.log"))
+
+
+def tearDownModule():
+    global _MODULE_LOG_TMPDIR
+    from ankihub_searcher.debug_log import configure_log_file
+
+    configure_log_file(None)
+    if _MODULE_LOG_TMPDIR is not None:
+        _MODULE_LOG_TMPDIR.cleanup()
+        _MODULE_LOG_TMPDIR = None
 
 
 class FakePoint:

@@ -1,6 +1,13 @@
 # Changelog
 
-All notable changes to **Smart Search (AnkiSmartSearch)** are documented in this file.
+All notable changes to **Smart Search (`anki-SmartSearch`)** are documented in this file.
+
+## [0.6.2] - 2026-12-04
+
+### Novità e Modifiche
+- **Rimozione completa dell'updater GitHub:** eliminati `updater.py`, `test_updater.py` e la voce di menu *"Verifica aggiornamenti"*. Gli aggiornamenti dell'add-on avvengono ora tramite AnkiWeb.
+- **Aggiornamento repository e build automatica via GitHub Actions:** aggiornati i riferimenti a `atturk/anki-SmartSearch`; aggiunti i workflow `.github/workflows/ci.yml` e `.github/workflows/release.yml` per eseguire i test e pubblicare nelle release un unico asset `SmartSearch.ankiaddon` (rimossi i pacchetti duplicati e i file binari `.ankiaddon` tracciati nel repository Git).
+- **Pulizia di test e documentazione:** generalizzato `tests/test_live_ankiconnect.py` (rimossi porta/ID locali hardcodati), sostituito il placeholder di test tipo API key e ripuliti riferimenti ambientali/personali nella documentazione.
 
 ## [0.6.1] - 2026-11-23
 

@@ -22,12 +22,11 @@
 
 ---
 
-## 2. Real Collection Insights (Verified via AnkiConnect Inspection)
-Inspection of the target Anki environment (`Anki` with FSRS / RWKV and `AnkiConnect Extended` on port `3343`) revealed critical structural facts that the implementation **must** handle:
+## 2. Collection Structure & Noise Handling
+Real-world medical decks exhibit structural characteristics that the implementation **must** handle:
 
 1. **Massive Note Counts & Card Ratios:**
-   - `AnKing Step Deck`: **28,662 notes** / **35,082 cards** (~34,871 suspended, ~211 active). Primary Note Type: `AnKingOverhaul (AnKing Step Deck / AnKingMed)`.
-   - `Mastering Radiology`: **23,751 notes** / **25,819 cards** (100% suspended). Primary Note Types: `Mastering Radiology (AnkiCollab) (Mastering Radiology / drradiology)-a1ef2` (20,702 notes), `Test Anatomy ...` (1,911 notes), `Image Occlusion Enhanced ...` (~979 notes).
+   - Large decks such as `AnKing Step Deck` (~28,600+ notes / ~35,000+ cards) or `Mastering Radiology` (~23,700+ notes / ~25,800+ cards) can be mostly suspended while selectively unsuspending cards as topics are studied. Primary Note Types: `AnKingOverhaul (AnKing Step Deck / AnKingMed)` and `Mastering Radiology`.
 2. **Field Noise vs. Signal:**
    - In `AnKingOverhaul`, clinical content lives in `Text` and `Extra`. Other fields (`Sketchy`, `Sketchy 2`, `Sketchy Extra`, `Physeo`, `Bootcamp`, `Picmonic`, `Pixorize`) contain mostly `<img>` tags and external video `<a>` links (`"Watch associated Bootcamp video..."`).
    - In `Mastering Radiology`, clinical text lives in `Text` and `Extra` (and optionally `Radiopaedia Text`), while image occlusion notes use `Header`, `Footer`, `Remarks`, `Extra 1`, `Extra 2`, or `Answer`.
@@ -67,7 +66,7 @@ AnkiHubSearcher/
 └── tests/
     ├── test_text_utils.py         # Unit tests for Markdown parser, Cloze cleaner, Smart Tag cleaner
     ├── test_storage_and_search.py # Unit tests for SQLite FTS5 + Cosine Similarity + RRF fusion + Model isolation
-    └── test_live_ankiconnect.py   # Read-only integration test against port 3343 verifying real AnKing note preprocessing
+    └── test_live_ankiconnect.py   # Optional read-only integration test via AnkiConnect verifying note preprocessing
 ```
 
 ---

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Build & Versioning script for AnkiHubSearcher (.ankiaddon packager).
+"""Build & Versioning script for Smart Search (.ankiaddon packager).
 
 Usage:
-    python3 scripts/build_addon.py                  # Build current version in VERSION
-    python3 scripts/build_addon.py --set-version 0.2.0  # Bump version & build
+    python3 scripts/build_addon.py                     # Build dist/SmartSearch.ankiaddon
+    python3 scripts/build_addon.py --set-version 0.6.2 # Bump version & build
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import zipfile
+from typing import Optional
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 VERSION_FILE = os.path.join(ROOT_DIR, "VERSION")
@@ -61,40 +62,37 @@ def set_version(version: str) -> None:
         with open(main_dlg_file, "w", encoding="utf-8") as f:
             f.write(dlg_text)
 
-    # 5. Update updater.py
-    updater_file = os.path.join(SRC_DIR, "updater.py")
-    if os.path.exists(updater_file):
-        with open(updater_file, "r", encoding="utf-8") as f:
-            up_text = f.read()
-        up_text = re.sub(r'CURRENT_VERSION\s*=\s*"[^"]+"', f'CURRENT_VERSION = "{version}"', up_text)
-        with open(updater_file, "w", encoding="utf-8") as f:
-            f.write(up_text)
 
+def package_addon(version: str, output_path: Optional[str] = None) -> str:
+    out_path = os.path.abspath(output_path or os.path.join(DIST_DIR, "SmartSearch.ankiaddon"))
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
-def package_addon(version: str) -> tuple[str, str]:
-    os.makedirs(DIST_DIR, exist_ok=True)
-    versioned_out = os.path.join(DIST_DIR, f"AnkiHubSearcher-v{version}.ankiaddon")
-    smart_out = os.path.join(DIST_DIR, f"SmartSearch-v{version}.ankiaddon")
-    latest_out = os.path.join(ROOT_DIR, "AnkiHubSearcher.ankiaddon")
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        for root, dirs, files in os.walk(SRC_DIR):
+            dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", "user_files", ".git"))
+            for fname in sorted(files):
+                if (
+                    fname.endswith((".pyc", ".pyo", ".DS_Store", ".db", ".log", "meta.json"))
+                    or ".log." in fname
+                ):
+                    continue
+                full_path = os.path.join(root, fname)
+                rel_path = os.path.relpath(full_path, SRC_DIR)
+                zf.write(full_path, rel_path)
 
-    for out_path in (versioned_out, smart_out, latest_out):
-        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for root, dirs, files in os.walk(SRC_DIR):
-                dirs[:] = [d for d in dirs if d not in ("__pycache__", "user_files", ".git")]
-                for fname in sorted(files):
-                    if fname.endswith((".pyc", ".pyo", ".DS_Store", ".db", "meta.json")):
-                        continue
-                    full_path = os.path.join(root, fname)
-                    rel_path = os.path.relpath(full_path, SRC_DIR)
-                    zf.write(full_path, rel_path)
-
-    return latest_out, versioned_out
+    return out_path
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build AnkiHubSearcher .ankiaddon package")
-    parser.add_argument("--set-version", type=str, help="Set new semantic version (e.g. 0.1.0)")
+    parser = argparse.ArgumentParser(description="Build Smart Search .ankiaddon package")
+    parser.add_argument("--set-version", type=str, help="Set new semantic version (e.g. 0.6.2)")
     parser.add_argument("--skip-tests", action="store_true", help="Skip running unit tests before packaging")
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=None,
+        help="Output .ankiaddon file path (default: dist/SmartSearch.ankiaddon)",
+    )
     args = parser.parse_args()
 
     if args.set_version:
@@ -112,10 +110,9 @@ def main() -> None:
         if res.returncode != 0:
             sys.exit(res.returncode)
 
-    latest_out, versioned_out = package_addon(version)
-    print(f"\nSuccessfully built AnkiHubSearcher v{version}:")
-    print(f"  - {latest_out}")
-    print(f"  - {versioned_out}")
+    out_path = package_addon(version, output_path=args.output)
+    print(f"\nSuccessfully built Smart Search v{version}:")
+    print(f"  - {out_path}")
 
 
 if __name__ == "__main__":

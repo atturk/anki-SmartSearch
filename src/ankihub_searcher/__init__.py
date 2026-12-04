@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 import sys
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 from .ai_client import OpenAICompatibleClient
 from .config_manager import ConfigManager
@@ -32,7 +32,6 @@ from .ui.main_dialog import (
     SettingsDialog,
     show_search_summary,
 )
-from .updater import run_update_check_ui
 
 
 def open_search_dialog(initial_query: Any = None, parent: Optional[Any] = None) -> None:

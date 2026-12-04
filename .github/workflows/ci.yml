@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build SmartSearch.ankiaddon
+        run: python3 scripts/build_addon.py --skip-tests
+
+      - name: Verify single SmartSearch.ankiaddon package contents
+        run: |
+          python3 -c '
+          import glob, os, zipfile
+          zips = glob.glob("dist/*.ankiaddon")
+          assert zips == ["dist/SmartSearch.ankiaddon"], f"Unexpected .ankiaddon files: {zips}"
+          with zipfile.ZipFile(zips[0]) as zf:
+              names = set(zf.namelist())
+              assert "manifest.json" in names, "Missing manifest.json"
+              forbidden = [
+                  n for n in names
+                  if n == "updater.py"
+                  or "meta.json" in n
+                  or n.startswith("user_files/")
+                  or n.endswith((".db", ".log"))
+                  or ".log." in os.path.basename(n)
+              ]
+              assert not forbidden, f"Forbidden files in package: {forbidden}"
+          print("Verified dist/SmartSearch.ankiaddon cleanly.")
+          '

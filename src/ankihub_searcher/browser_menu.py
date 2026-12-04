@@ -752,11 +752,7 @@ def populate_smart_search_menu(
     4. Cronologia
     5. Indicizzazione
     6. Impostazioni
-    -- Separator --
-    7. Verifica aggiornamenti
     """
-    from .updater import run_update_check_ui
-
     actions: Dict[str, Any] = {}
 
     # 1. Nuova ricerca…
@@ -865,15 +861,6 @@ def populate_smart_search_menu(
         lambda _checked=False: _open_settings_dialog(browser or parent_window)
     )
     actions["settings"] = act_settings
-
-    menu.addSeparator()
-
-    # 7. Verifica aggiornamenti
-    act_updates = menu.addAction("Verifica aggiornamenti")
-    act_updates.triggered.connect(
-        lambda _checked=False: run_update_check_ui(browser or parent_window)
-    )
-    actions["updates"] = act_updates
 
     return actions
 
