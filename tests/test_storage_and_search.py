@@ -3675,6 +3675,9 @@ print("__JSON_RESULT__" + json.dumps(output))
         self.assertIn("ApoB-48", embedded_queries[0])
 
         # 2. Worker translates keywords in a single call for multiple units
+        with self.storage._get_connection() as _c:
+            _c.execute("DELETE FROM keyword_translations_cache")
+            _c.commit()
         mock_ai.chat_completion_json.reset_mock()
         mock_ai.chat_completion_json.return_value = {
             "translations": [
@@ -3711,6 +3714,9 @@ print("__JSON_RESULT__" + json.dumps(output))
         self.assertEqual(finished_payloads[0].get("warning"), "")
 
         # 3. Fallback to original keywords on exception with warning
+        with self.storage._get_connection() as _c:
+            _c.execute("DELETE FROM keyword_translations_cache")
+            _c.commit()
         mock_ai.chat_completion_json.reset_mock()
         mock_ai.chat_completion_json.side_effect = Exception("Chat model error")
         finished_payloads.clear()
@@ -4918,4 +4924,210 @@ class TestV063IndexingConcurrencyAndFTS(unittest.TestCase):
             self.assertEqual(len(results), 2)
             self.assertEqual(len(embed_calls), 1)
             self.assertEqual(sorted(r["embeddings_indexed"] for r in results), [0, 1])
+            col.conn.close()
+
+
+class TestV070PerformanceCachesAndBLAS(unittest.TestCase):
+    """v0.7.0: native BLAS matrix batching, RAM caches, keyword translation cache, and progress steps."""
+
+    def test_blas_batch_matches_pure_python_and_candidate_filter(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SearchDatabase(os.path.join(tmpdir, "v070_blas.db"))
+            model_id = "lm_studio::qwen3-test"
+            vecs = {
+                101: [1.0, 0.0, 0.0, 0.0],
+                102: [0.8, 0.6, 0.0, 0.0],
+                103: [0.0, 1.0, 0.0, 0.0],
+                104: [0.6, 0.0, 0.8, 0.0],
+                105: [0.0, 0.0, 0.0, 1.0],
+            }
+            db.save_embeddings_batch([(nid, model_id, f"h{nid}", 4, v) for nid, v in vecs.items()])
+
+            q1 = [0.95, 0.31, 0.0, 0.0]
+            q2 = [0.5, 0.0, 0.866, 0.0]
+
+            # All candidates (K=2)
+            batch_hits, count_all = db.compute_similarities_matrix_batch(
+                model_id=model_id,
+                query_vecs=[q1, q2],
+                candidate_nids=None,
+                min_score=0.50,
+            )
+            self.assertEqual(count_all, 5)
+            ref1 = dict(db.batch_cosine_similarity(None, model_id, q1, force_pure_python=True))
+            ref2 = dict(db.batch_cosine_similarity(None, model_id, q2, force_pure_python=True))
+
+            self.assertGreaterEqual(len(batch_hits[0]), 2)
+            for nid, sc in batch_hits[0]:
+                self.assertAlmostEqual(sc, ref1[nid], places=5)
+            for nid, sc in batch_hits[1]:
+                self.assertAlmostEqual(sc, ref2[nid], places=5)
+
+            # Filtered sparse subset + keep_top1_if_empty
+            sub_hits, sub_cnt = db.compute_similarities_matrix_batch(
+                model_id=model_id,
+                query_vecs=[[0.0, 0.0, 0.0, 1.0]],
+                candidate_nids=[101, 102],
+                min_score=0.80,
+                keep_top1_if_empty=True,
+            )
+            self.assertEqual(sub_cnt, 2)
+            self.assertEqual(len(sub_hits[0]), 1)
+            self.assertIn(sub_hits[0][0][0], {101, 102})
+
+    def test_embedding_matrix_cache_hit_and_invalidation(self):
+        from ankihub_searcher.storage import _MATRIX_CACHE, invalidate_embedding_cache
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "v070_cache.db")
+            invalidate_embedding_cache(db_path)
+            db = SearchDatabase(db_path)
+            model_id = "lm_studio::qwen3-test"
+            db.save_embeddings_batch([(1, model_id, "h1", 2, [1.0, 0.0])])
+
+            m1 = db._get_cached_matrix(model_id)
+            self.assertIsNotNone(m1)
+            self.assertEqual(m1.nids, [1])
+
+            # Repeated call returns exact cached object in RAM
+            m2 = db._get_cached_matrix(model_id)
+            self.assertIs(m2, m1)
+
+            # Adding another embedding invalidates cache and reloads cleanly
+            db.save_embeddings_batch([(2, model_id, "h2", 2, [0.0, 1.0])])
+            m3 = db._get_cached_matrix(model_id)
+            self.assertIsNot(m3, m1)
+            self.assertEqual(sorted(m3.nids), [1, 2])
+
+            # Deleting embeddings clears cache
+            db.delete_embeddings_for_model(model_id)
+            self.assertIsNone(db._get_cached_matrix(model_id))
+            self.assertNotIn((os.path.abspath(db_path), model_id), _MATRIX_CACHE)
+
+    def test_tag_inverted_index_cache_exact_equivalence(self):
+        from ankihub_searcher.search_pipeline import compute_tag_similarity_scores
+
+        # Build >=500 notes to exercise the persistent inverted-index cache path
+        notes_tags = {}
+        for nid in range(1, 601):
+            tags = ["BroadTag::All"]
+            if nid % 20 == 0:
+                tags.append("Topic::Cardio::Arrhythmia::AFib")
+            if nid % 50 == 0:
+                tags.append("Topic::Cardio::HeartFailure")
+            if nid % 120 == 0:
+                tags.append("Drug::Amiodarone")
+            notes_tags[nid] = tags
+
+        # Cold call + warm cached call on full pool
+        scores_cold, ok_cold = compute_tag_similarity_scores([600], notes_tags, max_tag_df=250)
+        scores_warm, ok_warm = compute_tag_similarity_scores([600], notes_tags, max_tag_df=250)
+        self.assertTrue(ok_cold)
+        self.assertTrue(ok_warm)
+        self.assertEqual(scores_cold, scores_warm)
+        # Note 120, 240, 360, 480 share exact rare tags with note 600
+        self.assertIn(120, scores_warm)
+        self.assertIn(240, scores_warm)
+        self.assertNotIn(600, scores_warm)
+
+        # Candidate subset filtering
+        scoped, ok_scoped = compute_tag_similarity_scores(
+            [600], notes_tags, max_tag_df=250, candidate_nids={120, 200}
+        )
+        self.assertTrue(ok_scoped)
+        self.assertEqual(set(scoped.keys()), {120, 200})
+        self.assertEqual(scoped[120], scores_cold[120])
+
+    def test_keyword_translation_cache_full_and_partial_hits(self):
+        from ankihub_searcher.text_utils import LectureUnit
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SearchDatabase(os.path.join(tmpdir, "v070_trans.db"))
+            cfg = ConfigManager(chat_provider="openrouter", chat_model="test-chat-model")
+            ai_calls = []
+
+            def fake_chat(messages, **kwargs):
+                user_msg = messages[-1]["content"]
+                ai_calls.append(user_msg)
+                items = []
+                if "Glicolisi" in user_msg:
+                    items.append({"it": "Glicolisi", "en": "glycolysis"})
+                if "Lattato" in user_msg:
+                    items.append({"it": "Lattato", "en": "lactate"})
+                if "Chetogenesi" in user_msg:
+                    items.append({"it": "Chetogenesi", "en": "ketogenesis"})
+                return {"translations": items}
+
+            ai_client = MagicMock()
+            ai_client.chat_completion_json.side_effect = fake_chat
+            pipeline = SmartSearchPipeline(cfg, db, ai_client)
+
+            u1 = [LectureUnit("Metabolismo", "Metabolismo", "", keywords=["Glicolisi", "Lattato"])]
+            res1 = pipeline.translate_keywords(u1)
+            self.assertEqual(res1, {"Glicolisi": "glycolysis", "Lattato": "lactate"})
+            self.assertEqual(len(ai_calls), 1)
+
+            # Second identical call hits SQLite cache -> ZERO LLM calls!
+            res2 = pipeline.translate_keywords(u1)
+            self.assertEqual(res2, res1)
+            self.assertEqual(len(ai_calls), 1)
+
+            # Partial hit: 1 cached + 1 new keyword -> LLM receives ONLY the new keyword!
+            u2 = [LectureUnit("Metabolismo", "Metabolismo", "", keywords=["Glicolisi", "Chetogenesi"])]
+            res3 = pipeline.translate_keywords(u2)
+            self.assertEqual(res3, {"Glicolisi": "glycolysis", "Chetogenesi": "ketogenesis"})
+            self.assertEqual(len(ai_calls), 2)
+            self.assertNotIn("Glicolisi", ai_calls[1])
+            self.assertIn("Chetogenesi", ai_calls[1])
+
+    def test_worker_indexing_progress_advances_from_fts_to_vectors(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SearchDatabase(os.path.join(tmpdir, "v070_prog.db"))
+            col = MockAnkiCol()
+            col.models.all_names_and_ids.return_value = [{"id": 1, "name": "Cloze"}]
+            col.models.get.return_value = {
+                "id": 1,
+                "name": "Cloze",
+                "flds": [{"name": "Text"}, {"name": "Extra"}],
+            }
+            col.conn.execute(
+                "INSERT INTO notes (id, mid, mod, flds, tags) VALUES (9901, 1, 10, 'GLUT4 insulin\x1fMuscle uptake', 'Endo')"
+            )
+            col.conn.execute("INSERT INTO cards (id, nid, did, queue) VALUES (19901, 9901, 100, -1)")
+            col.conn.commit()
+            col.find_notes = MagicMock(return_value=[9901])
+
+            cfg = ConfigManager(
+                selected_decks=["AnKing Step Deck"],
+                search_query='"deck:AnKing Step Deck"',
+                search_input_mode="keyword",
+                keyword_translate=False,
+                embed_provider="lm_studio",
+                embed_model="qwen-test",
+            )
+            ai_client = MagicMock()
+            ai_client.get_embeddings.side_effect = lambda texts, **kw: [[1.0, 0.0] for _ in texts]
+
+            worker = SearchBatchWorker(
+                col=col,
+                config=cfg,
+                storage=db,
+                ai_client=ai_client,
+                raw_text="GLUT4",
+                base_deck_name="",
+                input_mode="keyword",
+                create_deck=False,
+            )
+            seen_prog = []
+            done_res = []
+            worker.progress_sig.connect(lambda v, m, txt: seen_prog.append((v, m, txt)))
+            worker.finished_sig.connect(lambda r: done_res.append(r))
+            worker.run()
+
+            self.assertEqual(len(done_res), 1)
+            self.assertEqual(done_res[0]["status"], "done")
+            fts_vals = [v for v, _, txt in seen_prog if "indice FTS" in txt]
+            vec_vals = [v for v, _, txt in seen_prog if "Indicizzazione vettori" in txt]
+            self.assertTrue(fts_vals and max(fts_vals) <= 2)
+            self.assertTrue(vec_vals and max(vec_vals) == 15)
             col.conn.close()

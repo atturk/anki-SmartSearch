@@ -9,12 +9,15 @@ Manages:
 
 from __future__ import annotations
 
+import array
+import ctypes
 import json
 import math
 import os
 import re
 import sqlite3
 import struct
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -23,6 +26,86 @@ from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
 
 _DB_LOCKS_GUARD = threading.Lock()
 _DB_LOCKS: Dict[str, threading.RLock] = {}
+
+_BLAS_INIT_LOCK = threading.Lock()
+_BLAS_INITIALIZED = False
+_CBLAS_SGEMM: Optional[Any] = None
+
+
+def _load_accelerate_sgemm() -> Optional[Any]:
+    """Loads Apple Accelerate cblas_sgemm via dyld shared cache on macOS (zero dependencies)."""
+    global _BLAS_INITIALIZED, _CBLAS_SGEMM
+    if _BLAS_INITIALIZED:
+        return _CBLAS_SGEMM
+    with _BLAS_INIT_LOCK:
+        if _BLAS_INITIALIZED:
+            return _CBLAS_SGEMM
+        _BLAS_INITIALIZED = True
+        if sys.platform != "darwin":
+            _CBLAS_SGEMM = None
+            return None
+        try:
+            accel = ctypes.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+            fn = accel.cblas_sgemm
+            fn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_float,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_float,
+                ctypes.c_void_p,
+                ctypes.c_int,
+            ]
+            fn.restype = None
+            _CBLAS_SGEMM = fn
+        except Exception:
+            _CBLAS_SGEMM = None
+        return _CBLAS_SGEMM
+
+
+@dataclass
+class _CachedEmbeddingMatrix:
+    signature: Tuple[int, int, int]
+    nids: List[int]
+    dim: int
+    raw_bytes: bytes
+    nid_to_idx: Dict[int, int]
+    np_matrix: Optional[Any] = None
+
+
+_MATRIX_CACHE_GUARD = threading.Lock()
+_MATRIX_CACHE: Dict[Tuple[str, str], _CachedEmbeddingMatrix] = {}
+_MAX_MATRIX_CACHE_ENTRIES = 2
+
+_MOD_MAP_CACHE_GUARD = threading.Lock()
+_MOD_MAP_CACHE: Dict[str, Tuple[Tuple[int, int], Dict[int, Tuple[int, str]]]] = {}
+
+
+def invalidate_embedding_cache(db_path: str, model_id: Optional[str] = None) -> None:
+    """Clears in-RAM embedding matrix cache for db_path (all models or a specific model)."""
+    key_path = db_path if db_path == ":memory:" else os.path.abspath(db_path)
+    with _MATRIX_CACHE_GUARD:
+        to_del = [
+            k
+            for k in _MATRIX_CACHE
+            if k[0] == key_path and (model_id is None or k[1] == model_id)
+        ]
+        for k in to_del:
+            _MATRIX_CACHE.pop(k, None)
+
+
+def invalidate_notes_mod_cache(db_path: str) -> None:
+    """Clears in-RAM stored notes mod map cache for db_path."""
+    key_path = db_path if db_path == ":memory:" else os.path.abspath(db_path)
+    with _MOD_MAP_CACHE_GUARD:
+        _MOD_MAP_CACHE.pop(key_path, None)
 
 
 def _get_db_lock(db_path: str) -> threading.RLock:
@@ -259,6 +342,20 @@ class SearchDatabase:
                         )
                     conn.execute("PRAGMA user_version = 2")
 
+                # 5. Persistent cache for LLM keyword translations
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS keyword_translations_cache (
+                        src_kw_norm TEXT NOT NULL,
+                        context_key TEXT NOT NULL,
+                        chat_model TEXT NOT NULL,
+                        translated_en TEXT NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (src_kw_norm, context_key, chat_model)
+                    )
+                    """
+                )
+
                 conn.commit()
 
     # ---------------- Note Content & FTS Operations ----------------
@@ -301,6 +398,7 @@ class SearchDatabase:
                     fts_data,
                 )
                 conn.commit()
+        invalidate_notes_mod_cache(self.db_path)
 
     def update_notes_mod_batch(self, mod_updates: List[Tuple[int, int]]) -> None:
         """Updates only note_mod for notes whose cleaned content_hash did not change."""
@@ -313,13 +411,38 @@ class SearchDatabase:
                     [(int(mod), int(nid)) for nid, mod in mod_updates],
                 )
                 conn.commit()
+        invalidate_notes_mod_cache(self.db_path)
 
     def get_stored_notes_mod_map(self) -> Dict[int, Tuple[int, str]]:
-        """Returns {nid: (note_mod, content_hash)} for fast incremental checks."""
+        """Returns {nid: (note_mod, content_hash)} for fast incremental checks (cached in RAM)."""
+        if self.db_path == ":memory:":
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT nid, note_mod, content_hash FROM notes_content")
+                return {row["nid"]: (row["note_mod"], row["content_hash"]) for row in cur.fetchall()}
+
+        key_path = os.path.abspath(self.db_path)
         with self._get_connection() as conn:
             cur = conn.cursor()
+            srow = cur.execute(
+                "SELECT COUNT(*), COALESCE(MAX(note_mod), 0) FROM notes_content"
+            ).fetchone()
+            sig = (int(srow[0]), int(srow[1]))
+            if sig[0] == 0:
+                invalidate_notes_mod_cache(self.db_path)
+                return {}
+            with _MOD_MAP_CACHE_GUARD:
+                cached = _MOD_MAP_CACHE.get(key_path)
+                if cached is not None and cached[0] == sig:
+                    return dict(cached[1])
             cur.execute("SELECT nid, note_mod, content_hash FROM notes_content")
-            return {row["nid"]: (row["note_mod"], row["content_hash"]) for row in cur.fetchall()}
+            mod_map = {row["nid"]: (row["note_mod"], row["content_hash"]) for row in cur.fetchall()}
+
+        with _MOD_MAP_CACHE_GUARD:
+            if len(_MOD_MAP_CACHE) >= 2 and key_path not in _MOD_MAP_CACHE:
+                _MOD_MAP_CACHE.pop(next(iter(_MOD_MAP_CACHE)))
+            _MOD_MAP_CACHE[key_path] = (sig, mod_map)
+        return dict(mod_map)
 
     def classify_notes_for_indexing(
         self,
@@ -449,6 +572,7 @@ class SearchDatabase:
                     packed_records,
                 )
                 conn.commit()
+        invalidate_embedding_cache(self.db_path)
 
     def load_embeddings_for_notes(
         self,
@@ -553,19 +677,375 @@ class SearchDatabase:
 
         Returns list of (nid, similarity_score) sorted descending by score.
         """
+        if not force_pure_python:
+            batch_hits, _ = self.compute_similarities_matrix_batch(
+                model_id=model_id,
+                query_vecs=[query_vec],
+                candidate_nids=candidate_nids,
+                min_score=-2.0,
+                keep_top1_if_empty=False,
+                force_pure_python=False,
+            )
+            return batch_hits[0] if batch_hits else []
         nid_list, vecs, _ = self.load_embeddings_for_notes(candidate_nids, model_id)
         return self.compute_similarities_from_loaded(
             nid_list=nid_list,
             vecs=vecs,
             query_vec=query_vec,
-            force_pure_python=force_pure_python,
+            force_pure_python=True,
         )
+
+    def _get_cached_matrix(self, model_id: str) -> Optional[_CachedEmbeddingMatrix]:
+        """Returns cached contiguous float32 embedding matrix for model_id, reloading if DB changed."""
+        if self.db_path == ":memory:":
+            return None
+        key_path = os.path.abspath(self.db_path)
+        cache_key = (key_path, model_id)
+
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            row = cur.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(vector_blob)), 0), COALESCE(MAX(rowid), 0) "
+                "FROM note_embeddings WHERE model_id = ?",
+                (model_id,),
+            ).fetchone()
+            sig = (int(row[0]), int(row[1]), int(row[2]))
+            if sig[0] == 0:
+                invalidate_embedding_cache(self.db_path, model_id)
+                return None
+
+            with _MATRIX_CACHE_GUARD:
+                cached = _MATRIX_CACHE.get(cache_key)
+                if cached is not None and cached.signature == sig:
+                    return cached
+
+            rows = cur.execute(
+                "SELECT nid, dim, vector_blob FROM note_embeddings WHERE model_id = ?",
+                (model_id,),
+            ).fetchall()
+
+        if not rows:
+            return None
+
+        dim = int(rows[0]["dim"])
+        nids = [int(r["nid"]) for r in rows]
+        raw_bytes = b"".join(r["vector_blob"] for r in rows)
+        nid_to_idx = {nid: idx for idx, nid in enumerate(nids)}
+        entry = _CachedEmbeddingMatrix(
+            signature=sig,
+            nids=nids,
+            dim=dim,
+            raw_bytes=raw_bytes,
+            nid_to_idx=nid_to_idx,
+            np_matrix=None,
+        )
+
+        with _MATRIX_CACHE_GUARD:
+            if len(_MATRIX_CACHE) >= _MAX_MATRIX_CACHE_ENTRIES and cache_key not in _MATRIX_CACHE:
+                _MATRIX_CACHE.pop(next(iter(_MATRIX_CACHE)))
+            _MATRIX_CACHE[cache_key] = entry
+        return entry
+
+    def get_embeddings_by_nids(
+        self,
+        nids: Sequence[int],
+        model_id: str,
+    ) -> Dict[int, List[float]]:
+        """Reads vectors for specific nids using RAM cache if warm, else targeted SQL lookup."""
+        unique_nids = list({int(n) for n in nids})
+        if not unique_nids:
+            return {}
+
+        if self.db_path != ":memory:":
+            key_path = os.path.abspath(self.db_path)
+            with _MATRIX_CACHE_GUARD:
+                cached = _MATRIX_CACHE.get((key_path, model_id))
+            if cached is not None:
+                dim = cached.dim
+                row_bytes = dim * 4
+                fmt = f"<{dim}f"
+                out: Dict[int, List[float]] = {}
+                all_found = True
+                for nid in unique_nids:
+                    idx = cached.nid_to_idx.get(nid)
+                    if idx is None:
+                        all_found = False
+                        break
+                    off = idx * row_bytes
+                    out[nid] = list(struct.unpack_from(fmt, cached.raw_bytes, off))
+                if all_found:
+                    return out
+
+        out_sql: Dict[int, List[float]] = {}
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            for i in range(0, len(unique_nids), 900):
+                chunk = unique_nids[i : i + 900]
+                ph = ",".join("?" * len(chunk))
+                cur.execute(
+                    f"SELECT nid, dim, vector_blob FROM note_embeddings WHERE model_id = ? AND nid IN ({ph})",
+                    [model_id, *chunk],
+                )
+                for r in cur.fetchall():
+                    out_sql[int(r["nid"])] = unpack_vector(r["vector_blob"], int(r["dim"]))
+        return out_sql
+
+    def compute_similarities_matrix_batch(
+        self,
+        model_id: str,
+        query_vecs: Sequence[Sequence[float]],
+        candidate_nids: Optional[Sequence[int]] = None,
+        min_score: float = -2.0,
+        keep_top1_if_empty: bool = False,
+        force_pure_python: bool = False,
+    ) -> Tuple[List[List[Tuple[int, float]]], int]:
+        """Computes dense cosine similarities for multiple query vectors in one native BLAS pass.
+
+        Uses cached float32 matrix in RAM + Apple Accelerate cblas_sgemm on macOS,
+        falling back to numpy or pure Python when unavailable.
+
+        Returns:
+            (per_query_hits, candidate_embedding_count)
+        """
+        if not query_vecs:
+            return [], 0
+        if candidate_nids is not None and len(candidate_nids) == 0:
+            return [[] for _ in query_vecs], 0
+
+        matrix = self._get_cached_matrix(model_id)
+        if matrix is None:
+            return [[] for _ in query_vecs], 0
+
+        n_rows = len(matrix.nids)
+        dim = matrix.dim
+        k_queries = len(query_vecs)
+
+        cand_set: Optional[Set[int]] = None
+        cand_count = n_rows
+        if candidate_nids is not None:
+            cand_set = {int(n) for n in candidate_nids}
+            cand_count = sum(1 for nid in cand_set if nid in matrix.nid_to_idx)
+            if cand_count == 0:
+                return [[] for _ in query_vecs], 0
+
+        norm_queries = [normalize_l2(q) for q in query_vecs]
+        cblas_sgemm = None if force_pure_python else _load_accelerate_sgemm()
+
+        results: List[List[Tuple[int, float]]] = []
+
+        if cblas_sgemm is not None:
+            q_bytes = b"".join(struct.pack(f"<{dim}f", *q) for q in norm_queries)
+            out_arr = array.array("f", b"\x00" * (4 * k_queries * n_rows))
+            out_ptr, _ = out_arr.buffer_info()
+            # Row-major: C (K x N) = Q (K x D) @ A^T (D x N)
+            cblas_sgemm(
+                101,  # CblasRowMajor
+                111,  # CblasNoTrans
+                112,  # CblasTrans
+                k_queries,
+                n_rows,
+                dim,
+                1.0,
+                q_bytes,
+                dim,
+                matrix.raw_bytes,
+                dim,
+                0.0,
+                out_ptr,
+                n_rows,
+            )
+
+            use_sparse_indices = (cand_set is not None) and (len(cand_set) < n_rows // 4)
+            cand_indices = (
+                [matrix.nid_to_idx[n] for n in cand_set if n in matrix.nid_to_idx]
+                if use_sparse_indices and cand_set is not None
+                else None
+            )
+
+            for q_i in range(k_queries):
+                off = q_i * n_rows
+                hits: List[Tuple[int, float]] = []
+                best_nid: Optional[int] = None
+                best_val = -2.0
+
+                if cand_indices is not None:
+                    for idx in cand_indices:
+                        s = out_arr[off + idx]
+                        nid = matrix.nids[idx]
+                        if s > best_val:
+                            best_val = s
+                            best_nid = nid
+                        if s >= min_score:
+                            hits.append((nid, s))
+                elif cand_set is not None:
+                    row_scores = out_arr[off : off + n_rows]
+                    for idx, s in enumerate(row_scores):
+                        nid = matrix.nids[idx]
+                        if nid not in cand_set:
+                            continue
+                        if s > best_val:
+                            best_val = s
+                            best_nid = nid
+                        if s >= min_score:
+                            hits.append((nid, s))
+                else:
+                    row_scores = out_arr[off : off + n_rows]
+                    for idx, s in enumerate(row_scores):
+                        if s > best_val:
+                            best_val = s
+                            best_nid = matrix.nids[idx]
+                        if s >= min_score:
+                            hits.append((matrix.nids[idx], s))
+
+                if not hits and keep_top1_if_empty and best_nid is not None:
+                    hits.append((best_nid, best_val))
+                else:
+                    hits.sort(key=lambda x: x[1], reverse=True)
+                results.append(hits)
+
+            return results, cand_count
+
+        if HAS_NUMPY and np is not None and not force_pure_python:
+            if matrix.np_matrix is None:
+                matrix.np_matrix = np.frombuffer(matrix.raw_bytes, dtype=np.float32).reshape(n_rows, dim)
+            q_mat = np.array(norm_queries, dtype=np.float32)
+            scores_mat = q_mat @ matrix.np_matrix.T
+            for q_i in range(k_queries):
+                row_scores = scores_mat[q_i]
+                hits = []
+                best_nid = None
+                best_val = -2.0
+                for idx in range(n_rows):
+                    nid = matrix.nids[idx]
+                    if cand_set is not None and nid not in cand_set:
+                        continue
+                    s = float(row_scores[idx])
+                    if s > best_val:
+                        best_val = s
+                        best_nid = nid
+                    if s >= min_score:
+                        hits.append((nid, s))
+                if not hits and keep_top1_if_empty and best_nid is not None:
+                    hits.append((best_nid, best_val))
+                else:
+                    hits.sort(key=lambda x: x[1], reverse=True)
+                results.append(hits)
+            return results, cand_count
+
+        # Pure-Python fallback
+        fmt = f"<{dim}f"
+        row_bytes = dim * 4
+        target_indices = (
+            [i for i, nid in enumerate(matrix.nids) if nid in cand_set]
+            if cand_set is not None
+            else list(range(n_rows))
+        )
+        per_q_hits: List[List[Tuple[int, float]]] = [[] for _ in range(k_queries)]
+        best_nids: List[Optional[int]] = [None] * k_queries
+        best_vals: List[float] = [-2.0] * k_queries
+
+        for idx in target_indices:
+            nid = matrix.nids[idx]
+            vec = struct.unpack_from(fmt, matrix.raw_bytes, idx * row_bytes)
+            for q_i, nq in enumerate(norm_queries):
+                s = sum(a * b for a, b in zip(vec, nq))
+                if s > best_vals[q_i]:
+                    best_vals[q_i] = s
+                    best_nids[q_i] = nid
+                if s >= min_score:
+                    per_q_hits[q_i].append((nid, float(s)))
+
+        for q_i in range(k_queries):
+            if not per_q_hits[q_i] and keep_top1_if_empty and best_nids[q_i] is not None:
+                per_q_hits[q_i].append((best_nids[q_i], best_vals[q_i]))
+            else:
+                per_q_hits[q_i].sort(key=lambda x: x[1], reverse=True)
+        return per_q_hits, cand_count
+
+    # ---------------- Keyword Translation Cache Operations ----------------
+
+    def get_cached_keyword_translations(
+        self,
+        keys: Sequence[Tuple[str, str]],
+        chat_model: str,
+    ) -> Dict[Tuple[str, str], str]:
+        """Retrieves cached English translations for (kw_lower, context_lower) pairs."""
+        if not keys or not chat_model:
+            return {}
+        out: Dict[Tuple[str, str], str] = {}
+        unique_kws = list({kw for kw, _ in keys if kw})
+        if not unique_kws:
+            return {}
+        wanted = set(keys)
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            for i in range(0, len(unique_kws), 900):
+                chunk = unique_kws[i : i + 900]
+                ph = ",".join("?" * len(chunk))
+                cur.execute(
+                    f"SELECT src_kw_norm, context_key, translated_en "
+                    f"FROM keyword_translations_cache "
+                    f"WHERE chat_model = ? AND src_kw_norm IN ({ph})",
+                    [chat_model, *chunk],
+                )
+                for row in cur.fetchall():
+                    k = (row["src_kw_norm"], row["context_key"])
+                    if k in wanted and row["translated_en"]:
+                        out[k] = row["translated_en"]
+        return out
+
+    def save_cached_keyword_translations(
+        self,
+        entries: Sequence[Tuple[str, str, str, str]],
+    ) -> None:
+        """Saves (src_kw_norm, context_key, chat_model, translated_en) entries."""
+        if not entries:
+            return
+        now = int(time.time())
+        rows = [
+            (kw.strip().lower(), ctx.strip().lower(), model.strip(), en.strip(), now)
+            for kw, ctx, model, en in entries
+            if kw.strip() and model.strip() and en.strip()
+        ]
+        if not rows:
+            return
+        with self._write_lock:
+            with self._get_connection() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO keyword_translations_cache (
+                        src_kw_norm, context_key, chat_model, translated_en, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(src_kw_norm, context_key, chat_model) DO UPDATE SET
+                        translated_en=excluded.translated_en,
+                        updated_at=excluded.updated_at
+                    """,
+                    rows,
+                )
+                conn.commit()
 
     def count_embeddings_for_notes(self, nids: Sequence[int], model_id: str) -> int:
         """Counts how many of the given nids have embeddings stored for model_id."""
         if not nids:
             return 0
-        target_set = set(nids)
+        target_set = {int(n) for n in nids}
+
+        if self.db_path != ":memory:":
+            key_path = os.path.abspath(self.db_path)
+            with _MATRIX_CACHE_GUARD:
+                cached = _MATRIX_CACHE.get((key_path, model_id))
+            if cached is not None:
+                with self._get_connection() as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(*), COALESCE(SUM(LENGTH(vector_blob)), 0), COALESCE(MAX(rowid), 0) "
+                        "FROM note_embeddings WHERE model_id = ?",
+                        (model_id,),
+                    ).fetchone()
+                    sig = (int(row[0]), int(row[1]), int(row[2]))
+                    if sig == cached.signature:
+                        idx_map = cached.nid_to_idx
+                        return sum(1 for n in target_set if n in idx_map)
+
         with self._get_connection() as conn:
             cur = conn.cursor()
             cur.execute("SELECT nid FROM note_embeddings WHERE model_id = ?", (model_id,))
@@ -603,7 +1083,9 @@ class SearchDatabase:
                 cur = conn.cursor()
                 cur.execute("DELETE FROM note_embeddings WHERE model_id = ?", (model_id,))
                 conn.commit()
-                return cur.rowcount
+                deleted = cur.rowcount
+        invalidate_embedding_cache(self.db_path, model_id)
+        return deleted
 
     def delete_inactive_models(self, active_model_id: str) -> int:
         """Deletes all cached embeddings for models other than active_model_id."""
@@ -612,7 +1094,9 @@ class SearchDatabase:
                 cur = conn.cursor()
                 cur.execute("DELETE FROM note_embeddings WHERE model_id != ?", (active_model_id,))
                 conn.commit()
-                return cur.rowcount
+                deleted = cur.rowcount
+        invalidate_embedding_cache(self.db_path)
+        return deleted
 
     def merge_external_db(self, external_db_path: str) -> Dict[str, int]:
         """Merges notes_content and note_embeddings from an external ankihub_searcher.db file."""
@@ -648,6 +1132,8 @@ class SearchDatabase:
                 finally:
                     cur.execute("DETACH DATABASE ext_db")
 
+        invalidate_embedding_cache(self.db_path)
+        invalidate_notes_mod_cache(self.db_path)
         return {"notes_merged": max(0, notes_merged), "embeddings_merged": max(0, embeddings_merged)}
 
     def export_db(self, target_path: str) -> float:
@@ -1047,6 +1533,9 @@ class SearchDatabase:
                     )
                     embeddings_imported = cur_emb.rowcount
                     conn.commit()
-                    return {"notes_imported": notes_imported, "embeddings_imported": embeddings_imported}
+                    res_dict = {"notes_imported": notes_imported, "embeddings_imported": embeddings_imported}
                 finally:
                     conn.execute("DETACH DATABASE src_db")
+        invalidate_embedding_cache(self.db_path)
+        invalidate_notes_mod_cache(self.db_path)
+        return res_dict

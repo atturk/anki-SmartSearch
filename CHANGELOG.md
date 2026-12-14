@@ -2,6 +2,15 @@
 
 All notable changes to **Smart Search (`anki-SmartSearch`)** are documented in this file.
 
+## [0.7.0] - 2026-12-14
+
+### Novità e Performance
+- **Motore vettoriale nativo Apple Accelerate BLAS (`cblas_sgemm` via `ctypes`) + Cache matrice `float32` in RAM:** Anki su macOS esegue Python senza `numpy`; in precedenza ogni ricerca rileggeva 205+ MB da SQLite, decomprimeva tutti i vettori e calcolava i prodotti scalari in Python puro (~2,5–3,4s per concetto). Ora gli embedding vengono mantenuti in un buffer `float32` contiguo in RAM (invalidato automaticamente a ogni modifica DB) e confrontati in un'unica chiamata nativa `cblas_sgemm` su tutti i concetti (oltre ~1.000× più veloce sulla parte locale, es. 85 concetti × 52k note da ~234s a <0,2s), con fallback automatico a `numpy` o puro Python su altri OS.
+- **Filtro rapido prima dell'ordinamento:** `compute_similarities_matrix_batch` filtra i candidati sotto soglia ed ordina solo i risultati sopravvissuti.
+- **Cache in RAM per `Trova carte simili`:** cache dei metadati `primary_text`/tag (invalidata tramite `(COUNT, MAX(mod))`) e indice invertito DF dei tag (`_TAG_INDEX_CACHE`) per ridurre la ricerca locale da ~7,6s a <0,5s a cache calda.
+- **Cache persistente per traduzioni Keyword (`keyword_translations_cache`):** memorizza per modello chat le traduzioni IT→EN già eseguite, evitando chiamate ripetute all'LLM quando si rilanciano ricerche con keyword note (traducendo solo le eventuali keyword nuove).
+- **Avanzamento reale della barra durante `[Verifica Indice]`:** la fase FTS5 copre 0–2% e la vettorializzazione avanza progressivamente dal 2% al 15%.
+
 ## [0.6.3] - 2026-12-14
 
 ### Fix

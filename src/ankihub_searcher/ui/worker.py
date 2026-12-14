@@ -315,10 +315,21 @@ class SearchBatchWorker(QThread):
             def _check_cancel() -> bool:
                 return self._is_cancelled
 
-            idx_budget = max(1, total_steps // 10)
+            fts_cap = max(1, total_steps // 50)
+            vec_cap = max(fts_cap + 1, int(total_steps * 0.15))
 
             def _on_idx_progress(cur: int, tot: int, msg: str) -> None:
-                val = min(idx_budget, int((cur / tot) * idx_budget)) if tot > 0 else 0
+                if "Indicizzazione vettori" in msg:
+                    if tot > 0:
+                        val = fts_cap + int((cur / tot) * (vec_cap - fts_cap))
+                    else:
+                        val = fts_cap
+                    val = max(fts_cap, min(vec_cap, val))
+                elif "Aggiornamento testo ed indice FTS" in msg:
+                    val = int((cur / tot) * fts_cap) if tot > 0 else 0
+                    val = max(0, min(fts_cap, val))
+                else:
+                    val = 0
                 emit_prog(val, f"[Verifica Indice] {msg}")
 
             idx_res = indexer.index_selected_decks(

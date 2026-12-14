@@ -234,7 +234,7 @@ from ..storage import SearchDatabase
 from ..text_utils import parse_markdown_units
 from .worker import IndexWorker, RollbackWorker, SearchBatchWorker
 
-CURRENT_VERSION = "0.6.3"
+CURRENT_VERSION = "0.7.0"
 
 # Strong references to active background SearchBatchWorker instances so they are not
 # garbage-collected after SearchDialog closes.
@@ -2159,7 +2159,11 @@ class SettingsDialog(QDialog):
         row_chat_model.addWidget(QLabel("Modello:"))
         self.combo_chat_model = QComboBox()
         self.combo_chat_model.setEditable(True)
-        row_chat_model.addWidget(self.combo_chat_model)
+        if hasattr(self.combo_chat_model, "setMinimumContentsLength"):
+            self.combo_chat_model.setMinimumContentsLength(24)
+        if hasattr(QComboBox, "SizeAdjustPolicy") and hasattr(self.combo_chat_model, "setSizeAdjustPolicy"):
+            self.combo_chat_model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        row_chat_model.addWidget(self.combo_chat_model, 1)
 
         btn_fetch_chat = QPushButton("Carica modelli")
         btn_fetch_chat.clicked.connect(self._fetch_chat_models)
@@ -2203,7 +2207,11 @@ class SettingsDialog(QDialog):
         row_embed_model.addWidget(QLabel("Modello:"))
         self.combo_embed_model = QComboBox()
         self.combo_embed_model.setEditable(True)
-        row_embed_model.addWidget(self.combo_embed_model)
+        if hasattr(self.combo_embed_model, "setMinimumContentsLength"):
+            self.combo_embed_model.setMinimumContentsLength(24)
+        if hasattr(QComboBox, "SizeAdjustPolicy") and hasattr(self.combo_embed_model, "setSizeAdjustPolicy"):
+            self.combo_embed_model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        row_embed_model.addWidget(self.combo_embed_model, 1)
 
         btn_fetch_embed = QPushButton("Carica modelli")
         btn_fetch_embed.clicked.connect(self._fetch_embed_models)

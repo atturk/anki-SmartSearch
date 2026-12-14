@@ -8,6 +8,7 @@ Paste your Italian lecture unit (or an entire Markdown document with multiple un
 
 ## ✨ Key Features
 
+- **⚡ Motore BLAS nativo & Cache in RAM (zero dipendenze):** accelera automaticamente la ricerca vettoriale su decine di migliaia di note tramite `Accelerate` (`cblas_sgemm`) su macOS (o `numpy` se presente), mantenendo gli embedding in RAM con invalidazione automatica e salvando in cache locale le traduzioni delle keyword per evitare chiamate LLM ripetute.
 - **🔎 Solo ricerca o mazzo filtrato:** di default la ricerca apre il Browser con le carte trovate ordinate per pertinenza, senza modificare nulla. Spunta "Rimuovi la sospensione e crea il mazzo filtrato" per riattivare le carte e creare il mazzo filtrato.
 - **⚡ Ricerca non bloccante in background & Log di debug:** di default sia la ricerca principale sia *Trova carte simili* vengono eseguite in background lasciando Anki utilizzabile, aprendo il Browser (o un popup se 0 note) al completamento; disattivabile dalle Impostazioni insieme all'accesso al file di log rotante `smart_search.log` nella tab *Interfaccia*.
 - **⚡ Modalità "Keyword" (Lite / Veloce):**

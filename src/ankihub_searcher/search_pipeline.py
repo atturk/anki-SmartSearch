@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import collections
 import math
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -535,20 +536,75 @@ class SmartSearchPipeline:
         Keywords are grouped by unit title for contextual disambiguation.
         Returns a dict mapping original Italian keyword to translated English term.
         """
-        prompt_lines: List[str] = []
+        keyword_translations_cached: Dict[str, str] = {}
+        units_for_llm: List[LectureUnit] = []
         has_keywords = False
+        chat_model_id = (self.config.chat_model or "").strip()
+        has_trans_cache = (
+            hasattr(self.storage, "get_cached_keyword_translations")
+            and hasattr(self.storage, "save_cached_keyword_translations")
+        )
+
+        all_kw_context_pairs: List[Tuple[str, str, str]] = []
         for unit in units:
             kws = [k.strip() for k in getattr(unit, "keywords", []) if k.strip()]
             if not kws:
                 continue
             has_keywords = True
             title = unit.unit_title.strip() if unit.unit_title else "Keywords"
-            prompt_lines.append(f"### Unit: {title}")
+            ctx_key = title.lower()
             for kw in kws:
-                prompt_lines.append(f"- {kw}")
+                all_kw_context_pairs.append((kw, kw.lower(), ctx_key))
 
         if not has_keywords:
             return {}
+
+        cached_lookup: Dict[Tuple[str, str], str] = {}
+        if has_trans_cache and chat_model_id:
+            cached_lookup = self.storage.get_cached_keyword_translations(
+                [(kw_low, ctx_key) for _, kw_low, ctx_key in all_kw_context_pairs],
+                chat_model=chat_model_id,
+            )
+
+        for unit in units:
+            kws = [k.strip() for k in getattr(unit, "keywords", []) if k.strip()]
+            if not kws:
+                continue
+            title = unit.unit_title.strip() if unit.unit_title else "Keywords"
+            ctx_key = title.lower()
+            missing_kws = []
+            for kw in kws:
+                hit = cached_lookup.get((kw.lower(), ctx_key))
+                if hit:
+                    keyword_translations_cached[kw] = hit
+                else:
+                    missing_kws.append(kw)
+            if missing_kws:
+                units_for_llm.append(
+                    LectureUnit(
+                        unit_title=title,
+                        deck_name=getattr(unit, "deck_name", title),
+                        body_text="",
+                        keywords=missing_kws,
+                    )
+                )
+
+        if not units_for_llm:
+            log_info(
+                "search_pipeline",
+                f"translate_keywords cache hit {len(keyword_translations_cached)}/{len(all_kw_context_pairs)} in 0.00s",
+            )
+            return keyword_translations_cached
+
+        prompt_lines: List[str] = []
+        for unit in units_for_llm:
+            kws = [k.strip() for k in getattr(unit, "keywords", []) if k.strip()]
+            if not kws:
+                continue
+            title = unit.unit_title.strip() if unit.unit_title else "Keywords"
+            prompt_lines.append(f"### Unit: {title}")
+            for kw in kws:
+                prompt_lines.append(f"- {kw}")
 
         user_prompt = (
             "Translate the following Italian keywords to standard English medical terms used in USMLE/AnKing:\n\n"
@@ -596,9 +652,13 @@ class SmartSearchPipeline:
                             trans_dict[it_v] = en_v
             return trans_dict
 
-        all_keywords: List[str] = [
-            k.strip() for unit in units for k in getattr(unit, "keywords", []) if k.strip()
+        all_keywords_pairs: List[Tuple[str, str]] = [
+            (k.strip(), (unit.unit_title.strip() if unit.unit_title else "Keywords").lower())
+            for unit in units_for_llm
+            for k in getattr(unit, "keywords", [])
+            if k.strip()
         ]
+        all_keywords: List[str] = [kw for kw, _ in all_keywords_pairs]
 
         def _align_to_keywords(res_obj: Any, trans_dict: Dict[str, str]) -> Dict[str, str]:
             """Maps translations back to the original keywords.
@@ -643,11 +703,21 @@ class SmartSearchPipeline:
 
                 translations = _align_to_keywords(res, _parse_translations(res))
                 if translations:
+                    if has_trans_cache and chat_model_id:
+                        save_entries = [
+                            (kw.lower(), ctx_key, chat_model_id, translations[kw])
+                            for kw, ctx_key in all_keywords_pairs
+                            if kw in translations
+                        ]
+                        if save_entries:
+                            self.storage.save_cached_keyword_translations(save_entries)
+                    merged = dict(keyword_translations_cached)
+                    merged.update(translations)
                     log_info(
                         "search_pipeline",
-                        f"translate_keywords -> {len(translations)}/{len(all_keywords)} translated in {time.monotonic() - t0:.2f}s",
+                        f"translate_keywords -> {len(translations)}/{len(all_keywords)} translated (+{len(keyword_translations_cached)} cached) in {time.monotonic() - t0:.2f}s",
                     )
-                    return translations
+                    return merged
 
                 if schema_to_use is not None:
                     log_warning(
@@ -668,11 +738,21 @@ class SmartSearchPipeline:
                     )
                     translations_no_schema = _align_to_keywords(res_no_schema, _parse_translations(res_no_schema))
                     if translations_no_schema:
+                        if has_trans_cache and chat_model_id:
+                            save_entries = [
+                                (kw.lower(), ctx_key, chat_model_id, translations_no_schema[kw])
+                                for kw, ctx_key in all_keywords_pairs
+                                if kw in translations_no_schema
+                            ]
+                            if save_entries:
+                                self.storage.save_cached_keyword_translations(save_entries)
+                        merged = dict(keyword_translations_cached)
+                        merged.update(translations_no_schema)
                         log_info(
                             "search_pipeline",
-                            f"translate_keywords (no-schema fallback) -> {len(translations_no_schema)}/{len(all_keywords)} in {time.monotonic() - t0:.2f}s",
+                            f"translate_keywords (no-schema fallback) -> {len(translations_no_schema)}/{len(all_keywords)} (+{len(keyword_translations_cached)} cached) in {time.monotonic() - t0:.2f}s",
                         )
-                        return translations_no_schema
+                        return merged
 
                 raise RuntimeError("LLM response did not contain any valid keyword translations.")
 
@@ -764,11 +844,39 @@ class SmartSearchPipeline:
         notes_agg: Dict[int, Dict[str, Any]] = {}
         raw_coverage_list: List[ConceptCoverage] = []
 
-        # Pre-load candidate vectors ONCE for all concepts in this unit
-        loaded_nids, loaded_vecs, _ = self.storage.load_embeddings_for_notes(
-            nids=candidate_nids,
-            model_id=active_model_id,
-        )
+        # Pre-compute dense similarities for all concepts in one BLAS batch when supported
+        valid_idx_map: Dict[int, int] = {}
+        valid_q_vecs: List[Sequence[float]] = []
+        for idx in range(len(concepts)):
+            q_vec = concept_vectors[idx] if idx < len(concept_vectors) else []
+            if q_vec:
+                valid_idx_map[idx] = len(valid_q_vecs)
+                valid_q_vecs.append(q_vec)
+
+        batch_dense_results: Optional[List[List[Tuple[int, float]]]] = None
+        loaded_cand_count = 0
+        loaded_nids: List[int] = []
+        loaded_vecs: Any = []
+
+        use_matrix_batch = hasattr(self.storage, "compute_similarities_matrix_batch")
+        if use_matrix_batch and valid_q_vecs:
+            try:
+                batch_dense_results, loaded_cand_count = self.storage.compute_similarities_matrix_batch(
+                    model_id=active_model_id,
+                    query_vecs=valid_q_vecs,
+                    candidate_nids=candidate_nids,
+                    min_score=min_dense_floor,
+                    keep_top1_if_empty=True,
+                )
+            except Exception:
+                batch_dense_results = None
+
+        if batch_dense_results is None:
+            loaded_nids, loaded_vecs, _ = self.storage.load_embeddings_for_notes(
+                nids=candidate_nids,
+                model_id=active_model_id,
+            )
+            loaded_cand_count = len(loaded_nids)
 
         for idx, concept in enumerate(concepts):
             q_vec = concept_vectors[idx] if idx < len(concept_vectors) else []
@@ -785,12 +893,15 @@ class SmartSearchPipeline:
                 )
                 continue
 
-            # A. Dense Cosine Similarity against pre-loaded matrix/vectors
-            dense_hits = self.storage.compute_similarities_from_loaded(
-                nid_list=loaded_nids,
-                vecs=loaded_vecs,
-                query_vec=q_vec,
-            )
+            # A. Dense Cosine Similarity (BLAS batch when available, else fallback)
+            if batch_dense_results is not None:
+                dense_hits = batch_dense_results[valid_idx_map[idx]]
+            else:
+                dense_hits = self.storage.compute_similarities_from_loaded(
+                    nid_list=loaded_nids,
+                    vecs=loaded_vecs,
+                    query_vec=q_vec,
+                )
             dense_scores: Dict[int, float] = {nid: score for nid, score in dense_hits}
 
             # B. Lexical FTS5 BM25 (skipped completely when hybrid_dense_weight is 1.0)
@@ -901,13 +1012,13 @@ class SmartSearchPipeline:
             combined_final.sort(key=lambda x: x.score, reverse=True)
             log_info(
                 "search_pipeline",
-                f"retrieve_for_concepts concepts={len(concepts)} candidates={len(loaded_nids)} threshold={eff_threshold:.2f} alpha={alpha:.2f} matched={len(combined_final)} in {time.monotonic() - t_retrieve_start:.2f}s",
+                f"retrieve_for_concepts concepts={len(concepts)} candidates={loaded_cand_count} threshold={eff_threshold:.2f} alpha={alpha:.2f} matched={len(combined_final)} in {time.monotonic() - t_retrieve_start:.2f}s",
             )
             return combined_final
         final_res = scored_notes[: max_cards_unit]
         log_info(
             "search_pipeline",
-            f"retrieve_for_concepts concepts={len(concepts)} candidates={len(loaded_nids)} threshold={eff_threshold:.2f} alpha={alpha:.2f} matched={len(final_res)} in {time.monotonic() - t_retrieve_start:.2f}s",
+            f"retrieve_for_concepts concepts={len(concepts)} candidates={loaded_cand_count} threshold={eff_threshold:.2f} alpha={alpha:.2f} matched={len(final_res)} in {time.monotonic() - t_retrieve_start:.2f}s",
         )
         return final_res
 
@@ -1065,6 +1176,134 @@ class SmartSearchPipeline:
 
 _STRUCT_REP_CACHE: Dict[int, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
 _MAX_STRUCT_CACHE_SIZE = 80000
+_NOTES_META_CACHE: Dict[str, Tuple[Tuple[int, int], Dict[int, str], Dict[int, List[str]]]] = {}
+_TAG_INDEX_CACHE: Optional[Dict[str, Any]] = None
+_PRIMARY_LOWER_CACHE: Optional[Dict[str, Any]] = None
+
+
+def _get_primary_lower_map(notes_primary_raw: Dict[int, str]) -> Dict[int, str]:
+    """Returns cached {nid: raw[:600].lower()} map for large collections."""
+    global _PRIMARY_LOWER_CACHE
+    if (
+        _PRIMARY_LOWER_CACHE is not None
+        and _PRIMARY_LOWER_CACHE["obj"] is notes_primary_raw
+        and _PRIMARY_LOWER_CACHE["len"] == len(notes_primary_raw)
+    ):
+        return _PRIMARY_LOWER_CACHE["data"]
+
+    low_map = {nid: raw[:600].lower() for nid, raw in notes_primary_raw.items() if raw}
+    if len(notes_primary_raw) >= 500:
+        _PRIMARY_LOWER_CACHE = {
+            "obj": notes_primary_raw,
+            "len": len(notes_primary_raw),
+            "data": low_map,
+        }
+    return low_map
+
+
+def _build_tag_index(
+    notes_tags: Dict[int, Sequence[str]],
+    max_tag_df: int,
+) -> Dict[str, Any]:
+    global _TAG_INDEX_CACHE
+
+    if (
+        _TAG_INDEX_CACHE is not None
+        and _TAG_INDEX_CACHE["tags_obj"] is notes_tags
+        and _TAG_INDEX_CACHE["raw_len"] == len(notes_tags)
+        and _TAG_INDEX_CACHE["max_tag_df"] == max_tag_df
+        and len(notes_tags) >= 500
+    ):
+        return _TAG_INDEX_CACHE["index"]
+
+    tagged_notes: Dict[int, List[str]] = {}
+    for nid, raw_tags in notes_tags.items():
+        cleaned = [str(t).strip() for t in raw_tags if str(t).strip()]
+        if cleaned:
+            tagged_notes[int(nid)] = cleaned
+
+    n_tagged = len(tagged_notes)
+    if n_tagged == 0:
+        return {"n_tagged": 0}
+
+    if n_tagged <= 3:
+        eff_max_df = n_tagged
+    elif n_tagged < 200:
+        eff_max_df = min(max_tag_df, max(3, int(0.50 * n_tagged)))
+    else:
+        eff_max_df = min(max_tag_df, max(40, int(0.15 * n_tagged)))
+
+    exact_df: Dict[str, int] = collections.Counter()
+    prefix_df: Dict[str, int] = collections.Counter()
+    note_tag_parts: Dict[int, Tuple[List[str], Set[str]]] = {}
+
+    for nid, ts in tagged_notes.items():
+        unique_lower = {t.lower() for t in ts}
+        for tl in unique_lower:
+            exact_df[tl] += 1
+        prefixes = {tl.rsplit("::", 1)[0] for tl in unique_lower if "::" in tl}
+        for p in prefixes:
+            prefix_df[p] += 1
+        note_tag_parts[nid] = ([t.lower() for t in ts], prefixes)
+
+    leaf_weights: Dict[str, float] = {}
+    leaf_postings: Dict[str, List[int]] = {}
+    for tl, df in exact_df.items():
+        if 1 <= df <= eff_max_df:
+            idf = math.log(1.0 + n_tagged / df)
+            leaf_weights[tl] = idf * idf
+            leaf_postings[tl] = []
+
+    parent_weights: Dict[str, float] = {}
+    parent_postings: Dict[str, List[int]] = {}
+    for p, pdf in prefix_df.items():
+        if 1 <= pdf <= eff_max_df:
+            pidf = math.log(1.0 + n_tagged / pdf)
+            parent_weights[p] = 0.35 * pidf * pidf
+            parent_postings[p] = []
+
+    note_c_sums: Dict[int, float] = {}
+    for nid, ts in tagged_notes.items():
+        c_sum = 0.0
+        seen_leaf_feats: Set[str] = set()
+        seen_parent_feats: Set[str] = set()
+        for t in ts:
+            tl = t.lower()
+            lw = leaf_weights.get(tl)
+            if lw is not None:
+                c_sum += lw
+                if tl not in seen_leaf_feats:
+                    seen_leaf_feats.add(tl)
+                    leaf_postings[tl].append(nid)
+            if "::" in tl:
+                p = tl.rsplit("::", 1)[0]
+                pw = parent_weights.get(p)
+                if pw is not None:
+                    c_sum += pw
+                    if p not in seen_parent_feats:
+                        seen_parent_feats.add(p)
+                        parent_postings[p].append(nid)
+        if c_sum > 0.0:
+            note_c_sums[nid] = c_sum
+
+    idx_obj = {
+        "n_tagged": n_tagged,
+        "eff_max_df": eff_max_df,
+        "tagged_notes": tagged_notes,
+        "leaf_weights": leaf_weights,
+        "parent_weights": parent_weights,
+        "leaf_postings": leaf_postings,
+        "parent_postings": parent_postings,
+        "note_c_sums": note_c_sums,
+    }
+    if len(notes_tags) >= 500:
+        _TAG_INDEX_CACHE = {
+            "tags_obj": notes_tags,
+            "raw_len": len(notes_tags),
+            "max_tag_df": max_tag_df,
+            "index": idx_obj,
+        }
+    return idx_obj
 
 
 def compute_tag_similarity_scores(
@@ -1085,51 +1324,31 @@ def compute_tag_similarity_scores(
     if not sel_set or not notes_tags:
         return {}, False
 
-    # Consider only notes that actually carry at least one tag for DF statistics
-    tagged_notes: Dict[int, List[str]] = {}
-    for nid, raw_tags in notes_tags.items():
-        cleaned = [str(t).strip() for t in raw_tags if str(t).strip()]
-        if cleaned:
-            tagged_notes[int(nid)] = cleaned
-
-    n_tagged = len(tagged_notes)
-    if n_tagged == 0:
+    idx = _build_tag_index(notes_tags, max_tag_df)
+    if idx.get("n_tagged", 0) == 0:
         return {}, False
 
-    if n_tagged <= 3:
-        eff_max_df = n_tagged
-    elif n_tagged < 200:
-        eff_max_df = min(max_tag_df, max(3, int(0.50 * n_tagged)))
-    else:
-        eff_max_df = min(max_tag_df, max(40, int(0.15 * n_tagged)))
-
-    exact_df: Dict[str, int] = collections.Counter()
-    prefix_df: Dict[str, int] = collections.Counter()
-    for ts in tagged_notes.values():
-        unique_lower = {t.lower() for t in ts}
-        for tl in unique_lower:
-            exact_df[tl] += 1
-        prefixes = {tl.rsplit("::", 1)[0] for tl in unique_lower if "::" in tl}
-        for p in prefixes:
-            prefix_df[p] += 1
+    tagged_notes: Dict[int, List[str]] = idx["tagged_notes"]
+    leaf_weights: Dict[str, float] = idx["leaf_weights"]
+    parent_weights: Dict[str, float] = idx["parent_weights"]
+    leaf_postings: Dict[str, List[int]] = idx["leaf_postings"]
+    parent_postings: Dict[str, List[int]] = idx["parent_postings"]
+    note_c_sums: Dict[int, float] = idx["note_c_sums"]
 
     def _extract_features(ts: Sequence[str]) -> Dict[Tuple[str, str], float]:
         feats: Dict[Tuple[str, str], float] = {}
         for t in ts:
             tl = t.lower()
-            df = exact_df.get(tl, 0)
-            if 1 <= df <= eff_max_df:
-                idf = math.log(1.0 + n_tagged / df)
-                feats[("L", tl)] = idf * idf
+            lw = leaf_weights.get(tl)
+            if lw is not None:
+                feats[("L", tl)] = lw
             if "::" in tl:
                 p = tl.rsplit("::", 1)[0]
-                pdf = prefix_df.get(p, 0)
-                if 1 <= pdf <= eff_max_df:
-                    pidf = math.log(1.0 + n_tagged / pdf)
+                pw = parent_weights.get(p)
+                if pw is not None:
                     k = ("P", p)
-                    w = 0.35 * pidf * pidf
-                    if w > feats.get(k, 0.0):
-                        feats[k] = w
+                    if pw > feats.get(k, 0.0):
+                        feats[k] = pw
         return feats
 
     # Aggregate query features across selected notes
@@ -1158,30 +1377,23 @@ def compute_tag_similarity_scores(
     if q_sum <= 1e-12:
         return {}, False
 
-    q_leaf_keys = {val for kind, val in q_feats if kind == "L"}
-    q_parent_keys = {val for kind, val in q_feats if kind == "P"}
+    candidate_pool: Set[int] = set()
+    for kind, val in q_feats:
+        if kind == "L":
+            candidate_pool.update(leaf_postings.get(val, ()))
+        else:
+            candidate_pool.update(parent_postings.get(val, ()))
+
+    candidate_pool -= sel_set
+    if candidate_nids is not None:
+        candidate_pool &= candidate_nids
 
     scores: Dict[int, float] = {}
-    for nid, ts in tagged_notes.items():
-        if nid in sel_set:
+    for nid in candidate_pool:
+        c_sum = note_c_sums.get(nid, 0.0)
+        if c_sum <= 0.0:
             continue
-        if candidate_nids is not None and nid not in candidate_nids:
-            continue
-
-        # Fast rejection before computing feature dict
-        has_overlap = False
-        for t in ts:
-            tl = t.lower()
-            if tl in q_leaf_keys:
-                has_overlap = True
-                break
-            if "::" in tl and tl.rsplit("::", 1)[0] in q_parent_keys:
-                has_overlap = True
-                break
-        if not has_overlap:
-            continue
-
-        c_feats = _extract_features(ts)
+        c_feats = _extract_features(tagged_notes[nid])
         if not c_feats:
             continue
 
@@ -1194,7 +1406,6 @@ def compute_tag_similarity_scores(
         if inter <= 0.0:
             continue
 
-        c_sum = sum(c_feats.values())
         cov = inter / q_sum
         dice = (2.0 * inter) / (q_sum + c_sum)
         raw = 0.65 * cov + 0.35 * dice
@@ -1268,12 +1479,12 @@ def compute_structural_similarity_scores(
     if len(pool_nids) > 1000 and q_word_weights:
         distinct_anchors = list(q_word_weights.items())
         min_weighted_hits = 3 if sum(w for _, w in distinct_anchors) >= 6 else 1
+        low_map = _get_primary_lower_map(notes_primary_raw)
         shortlist: List[Tuple[int, int]] = []
         for nid in pool_nids:
-            raw = notes_primary_raw[nid]
-            if not raw:
+            low = low_map.get(nid)
+            if not low:
                 continue
-            low = raw[:600].lower()
             w_hits = 0
             for w, weight in distinct_anchors:
                 if w in low:
@@ -1320,24 +1531,43 @@ def _load_notes_raw_meta(
             notes_tags[nid_i] = list(tags)
         return primary_texts, notes_tags
 
-    # Try reading directly from Anki collection DB (fast bulk SQL read)
+    # Try reading directly from Anki collection DB (fast bulk SQL read with RAM cache)
     db_obj = getattr(col, "db", None) if col is not None else None
     if db_obj is not None and hasattr(db_obj, "execute"):
         try:
             cand_set = {int(n) for n in candidate_nids} if candidate_nids is not None else None
             sel_set = {int(n) for n in selected_nids}
             rows = []
-            if cand_set is not None:
-                needed = list(sel_set | cand_set)
-                if len(needed) <= 900:
-                    if needed:
-                        ph = ",".join(str(x) for x in needed)
-                        rows = list(db_obj.execute(f"SELECT id, flds, tags FROM notes WHERE id IN ({ph})"))
-                else:
-                    target = set(needed)
-                    rows = [r for r in db_obj.execute("SELECT id, flds, tags FROM notes") if int(r[0]) in target]
+            if cand_set is not None and len(cand_set | sel_set) <= 900:
+                needed = list(cand_set | sel_set)
+                if needed:
+                    ph = ",".join(str(x) for x in needed)
+                    rows = list(db_obj.execute(f"SELECT id, flds, tags FROM notes WHERE id IN ({ph})"))
             else:
+                col_sig: Optional[Tuple[int, int]] = None
+                try:
+                    sig_row = list(db_obj.execute("SELECT COUNT(*), COALESCE(MAX(mod), 0) FROM notes"))
+                    if sig_row:
+                        col_sig = (int(sig_row[0][0]), int(sig_row[0][1]))
+                except Exception:
+                    col_sig = None
+
+                cache_key = f"col:{id(db_obj)}"
+                cached_meta = _NOTES_META_CACHE.get(cache_key)
+                if col_sig is not None and cached_meta is not None and cached_meta[0] == col_sig:
+                    return cached_meta[1], cached_meta[2]
+
                 rows = list(db_obj.execute("SELECT id, flds, tags FROM notes"))
+                for nid_val, flds_str, tags_str in rows:
+                    nid_i = int(nid_val)
+                    prim = extract_primary_field_raw(flds_str or "")
+                    if prim:
+                        primary_texts[nid_i] = prim
+                    notes_tags[nid_i] = [t for t in (tags_str or "").strip().split() if t]
+                if col_sig is not None and (primary_texts or any(notes_tags.values())):
+                    _NOTES_META_CACHE.clear()
+                    _NOTES_META_CACHE[cache_key] = (col_sig, primary_texts, notes_tags)
+                return primary_texts, notes_tags
 
             for nid_val, flds_str, tags_str in rows:
                 nid_i = int(nid_val)
@@ -1354,14 +1584,28 @@ def _load_notes_raw_meta(
     # Fallback to SmartSearch SQLite storage if available (e.g. standalone without col)
     try:
         fetch_nids: Optional[List[int]] = None
-        if candidate_nids is not None:
+        if candidate_nids is not None and len({int(n) for n in candidate_nids} | {int(n) for n in selected_nids}) <= 900:
             fetch_nids = list({int(n) for n in selected_nids} | {int(n) for n in candidate_nids})
         else:
-            # Load only selected_nids first; if storage has notes_content, load all
             sel_map = storage.get_notes_content([int(n) for n in selected_nids])
             if sel_map:
+                st_sig: Optional[Tuple[int, int]] = None
+                st_key = f"storage:{os.path.abspath(storage.db_path)}"
                 with storage._get_connection() as conn:
                     cur = conn.cursor()
+                    try:
+                        srow = cur.execute(
+                            "SELECT COUNT(*), COALESCE(MAX(note_mod), 0) FROM notes_content"
+                        ).fetchone()
+                        if srow is not None:
+                            st_sig = (int(srow[0]), int(srow[1]))
+                    except Exception:
+                        st_sig = None
+
+                    cached_st = _NOTES_META_CACHE.get(st_key)
+                    if st_sig is not None and cached_st is not None and cached_st[0] == st_sig:
+                        return cached_st[1], cached_st[2]
+
                     cur.execute("SELECT nid, clean_text, clean_tags FROM notes_content")
                     for r in cur.fetchall():
                         nid_i = int(r["nid"])
@@ -1371,6 +1615,9 @@ def _load_notes_raw_meta(
                         t_raw = (r["clean_tags"] or "").strip()
                         if t_raw:
                             notes_tags[nid_i] = [t.strip() for t in t_raw.split(",") if t.strip()]
+                if st_sig is not None and (primary_texts or any(notes_tags.values())):
+                    _NOTES_META_CACHE.clear()
+                    _NOTES_META_CACHE[st_key] = (st_sig, primary_texts, notes_tags)
                 return primary_texts, notes_tags
         if fetch_nids:
             c_map = storage.get_notes_content(fetch_nids)
@@ -1444,41 +1691,82 @@ def find_similar_notes(
     missing_emb: List[int] = []
 
     if want_emb:
-        sel_nids_list, sel_vecs, _dim = storage.load_embeddings_for_notes(
-            list(selected_nids), active_model_id
+        use_fast_emb = (
+            hasattr(storage, "get_embeddings_by_nids")
+            and hasattr(storage, "compute_similarities_matrix_batch")
         )
-        indexed_set = set(sel_nids_list)
-        missing_emb = [nid for nid in selected_nids if nid not in indexed_set]
+        sel_vec_map: Dict[int, List[float]] = {}
+        if use_fast_emb:
+            try:
+                sel_vec_map = storage.get_embeddings_by_nids(list(selected_nids), active_model_id)
+            except Exception:
+                use_fast_emb = False
 
-        if not missing_emb and sel_nids_list:
-            if np is not None and isinstance(sel_vecs, getattr(np, "ndarray", ())):
-                mean_arr = np.mean(sel_vecs, axis=0)
-                norm_mean = normalize_l2(mean_arr.tolist())
-            else:
-                if len(sel_vecs) == 1:
-                    norm_mean = normalize_l2(sel_vecs[0])
+        if use_fast_emb:
+            missing_emb = [nid for nid in selected_nids if nid not in sel_vec_map]
+            if not missing_emb and sel_vec_map:
+                sel_vecs_list = [sel_vec_map[nid] for nid in selected_nids if nid in sel_vec_map]
+                if len(sel_vecs_list) == 1:
+                    norm_mean = normalize_l2(sel_vecs_list[0])
                 else:
-                    dim_len = len(sel_vecs[0])
+                    dim_len = len(sel_vecs_list[0])
                     sum_vec = [0.0] * dim_len
-                    for v in sel_vecs:
+                    for v in sel_vecs_list:
                         for d in range(dim_len):
                             sum_vec[d] += v[d]
                     norm_mean = normalize_l2(sum_vec)
 
-            cand_list: Optional[Sequence[int]] = list(cand_set) if cand_set is not None else None
-            cand_nids_list, cand_vecs, _ = storage.load_embeddings_for_notes(
-                cand_list, active_model_id
-            )
-            if cand_nids_list:
-                similarities = storage.compute_similarities_from_loaded(
-                    cand_nids_list, cand_vecs, norm_mean
+                cand_list = list(cand_set) if cand_set is not None else None
+                emb_floor = min_score if eff_mode == "embedding" else 0.01
+                batch_hits, _ = storage.compute_similarities_matrix_batch(
+                    model_id=active_model_id,
+                    query_vecs=[norm_mean],
+                    candidate_nids=cand_list,
+                    min_score=emb_floor,
+                    keep_top1_if_empty=False,
                 )
                 emb_scores = {
                     int(nid): round(float(score), 4)
-                    for nid, score in similarities
+                    for nid, score in batch_hits[0]
                     if int(nid) not in sel_set and float(score) > 0.0
                 }
-            emb_active = True
+                emb_active = True
+        else:
+            sel_nids_list, sel_vecs, _dim = storage.load_embeddings_for_notes(
+                list(selected_nids), active_model_id
+            )
+            indexed_set = set(sel_nids_list)
+            missing_emb = [nid for nid in selected_nids if nid not in indexed_set]
+
+            if not missing_emb and sel_nids_list:
+                if np is not None and isinstance(sel_vecs, getattr(np, "ndarray", ())):
+                    mean_arr = np.mean(sel_vecs, axis=0)
+                    norm_mean = normalize_l2(mean_arr.tolist())
+                else:
+                    if len(sel_vecs) == 1:
+                        norm_mean = normalize_l2(sel_vecs[0])
+                    else:
+                        dim_len = len(sel_vecs[0])
+                        sum_vec = [0.0] * dim_len
+                        for v in sel_vecs:
+                            for d in range(dim_len):
+                                sum_vec[d] += v[d]
+                        norm_mean = normalize_l2(sum_vec)
+
+                cand_list: Optional[Sequence[int]] = list(cand_set) if cand_set is not None else None
+                cand_nids_list, cand_vecs, _ = storage.load_embeddings_for_notes(
+                    cand_list, active_model_id
+                )
+                if cand_nids_list:
+                    similarities = storage.compute_similarities_from_loaded(
+                        cand_nids_list, cand_vecs, norm_mean
+                    )
+                    emb_scores = {
+                        int(nid): round(float(score), 4)
+                        for nid, score in similarities
+                        if int(nid) not in sel_set and float(score) > 0.0
+                    }
+                emb_active = True
 
     if eff_mode == "embedding":
         if missing_emb:
