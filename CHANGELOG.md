@@ -2,6 +2,13 @@
 
 All notable changes to **Smart Search (`anki-SmartSearch`)** are documented in this file.
 
+## [0.6.3] - 2026-12-14
+
+### Fix
+- **Stop alle re-indicizzazioni inutili dopo sync AnkiHub / AnkiCollab:** in `storage.py` (`classify_notes_for_indexing`) e `indexer.py`, quando cambia il timestamp `note_mod` di una nota ma testo pulito e tag puliti hanno lo stesso `content_hash` (es. modifica di campi media non indicizzati o tag boilerplate filtrati), viene aggiornato solo `note_mod` saltando sia l'aggiornamento FTS sia il ricalcolo degli embedding.
+- **Aggiornamento FTS5 1000× più veloce (`rowid = nid`):** `upsert_notes_content_batch` e `import_database` allineano `notes_fts.rowid` a `nid` (con migrazione automatica trasparente `PRAGMA user_version = 2` all'apertura del DB) evitando il full-table scan su `DELETE FROM notes_fts WHERE nid = ?`.
+- **Eliminato `Errore: database is locked`:** connessioni SQLite con `timeout=30.0` e `PRAGMA busy_timeout=30000`, `PRAGMA journal_mode=WAL` spostato solo in inizializzazione DB, lock per file DB su scritture e indicizzazioni concorrenti, avviso esplicito in `IndexDialog` se un'indicizzazione è già attiva in background e avanzamento reale della barra durante la fase `[Verifica Indice]`.
+
 ## [0.6.2] - 2026-12-04
 
 ### Novità e Modifiche

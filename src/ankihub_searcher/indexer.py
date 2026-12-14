@@ -10,7 +10,9 @@ Indexes notes from selected decks:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -19,6 +21,31 @@ from .config_manager import ConfigManager
 from .debug_log import log_info, log_warning
 from .storage import SearchDatabase
 from .text_utils import clean_html_and_cloze, clean_tags
+
+_INDEXING_LOCKS_GUARD = threading.Lock()
+_INDEXING_LOCKS: Dict[str, threading.Lock] = {}
+_ACTIVE_INDEXING_PATHS: Set[str] = set()
+
+
+def _indexing_lock_key(db_path: str) -> str:
+    return db_path if db_path == ":memory:" else os.path.abspath(db_path)
+
+
+def _get_indexing_lock(db_path: str) -> threading.Lock:
+    key = _indexing_lock_key(db_path)
+    with _INDEXING_LOCKS_GUARD:
+        lock = _INDEXING_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _INDEXING_LOCKS[key] = lock
+        return lock
+
+
+def is_indexing_active(db_path: str) -> bool:
+    """Returns True if an indexing run is currently active for db_path."""
+    key = _indexing_lock_key(db_path)
+    with _INDEXING_LOCKS_GUARD:
+        return key in _ACTIVE_INDEXING_PATHS
 
 
 class DeckIndexer:
@@ -340,107 +367,163 @@ class DeckIndexer:
 
         active_model_id = self.config.get_active_model_id()
         t0 = time.monotonic()
-        needs_text_nids, needs_embed_nids = self.storage.get_notes_needing_indexing(notes_meta, active_model_id)
-        log_info(
-            "indexer",
-            f"index_selected_decks total={len(nids)} needs_text={len(needs_text_nids)} needs_embed={len(needs_embed_nids)} model={active_model_id}",
-        )
 
-        # Step 2: Batch update text and FTS
-        if needs_text_nids:
+        idx_lock = _get_indexing_lock(self.storage.db_path)
+        lock_key = _indexing_lock_key(self.storage.db_path)
+        if not idx_lock.acquire(blocking=False):
             if progress_callback:
-                progress_callback(
-                    0,
-                    len(needs_text_nids),
-                    f"Aggiornamento testo ed indice FTS per {len(needs_text_nids)} note...",
-                )
-
-            text_batch = []
-            for nid in needs_text_nids:
-                if nid in notes_raw_data:
-                    mid, note_mod, content_hash, clean_text, clean_tags_str = notes_raw_data[nid]
-                    text_batch.append((nid, mid, note_mod, content_hash, clean_text, clean_tags_str))
-
-            # Commit text updates in chunks of 500
-            for i in range(0, len(text_batch), 500):
-                self.storage.upsert_notes_content_batch(text_batch[i : i + 500])
-
-        # Step 3: Compute missing embeddings for active model
-        total_to_embed = len(needs_embed_nids)
-        embedded_count = 0
-
-        if total_to_embed > 0:
-            # We need the clean text for these notes
-            notes_content = self.storage.get_notes_content(needs_embed_nids)
-
-            for i in range(0, total_to_embed, batch_size):
+                progress_callback(0, len(nids), "In attesa del termine di un'altra indicizzazione in corso...")
+            while not idx_lock.acquire(timeout=0.5):
                 if cancel_check and cancel_check():
-                    log_warning(
-                        "indexer",
-                        f"Indexing cancelled at {embedded_count}/{total_to_embed} embeddings ({time.monotonic() - t0:.2f}s)",
-                    )
                     return {
                         "total": len(nids),
-                        "text_indexed": len(needs_text_nids),
-                        "embeddings_indexed": embedded_count,
+                        "text_indexed": 0,
+                        "mod_only_updated": 0,
+                        "embeddings_indexed": 0,
                         "cancelled": True,
                     }
 
-                batch_nids = needs_embed_nids[i : i + batch_size]
-                texts_for_ai: List[str] = []
-                valid_batch_meta: List[Tuple[int, str, str]] = []
+        with _INDEXING_LOCKS_GUARD:
+            _ACTIVE_INDEXING_PATHS.add(lock_key)
 
-                for nid in batch_nids:
-                    note_info = notes_content.get(nid)
-                    if not note_info:
-                        continue
-                    c_text = note_info["clean_text"]
-                    c_tags = note_info["clean_tags"]
-                    c_hash = note_info["content_hash"]
+        try:
+            needs_text_nids, needs_embed_nids, mod_only_updates = self.storage.classify_notes_for_indexing(
+                notes_meta, active_model_id
+            )
+            log_info(
+                "indexer",
+                f"index_selected_decks total={len(nids)} needs_text={len(needs_text_nids)} mod_only={len(mod_only_updates)} needs_embed={len(needs_embed_nids)} model={active_model_id}",
+            )
 
-                    # Truncate to reasonable character limit (e.g., 2000 chars) for embeddings
-                    combined = f"{c_text}\n{c_tags}".strip()
-                    if len(combined) > 2000:
-                        combined = combined[:2000]
+            # Step 1.5: Fast metadata sync when note_mod changed without affecting cleaned text/tags
+            if mod_only_updates:
+                for i in range(0, len(mod_only_updates), 2000):
+                    if cancel_check and cancel_check():
+                        return {
+                            "total": len(nids),
+                            "text_indexed": 0,
+                            "mod_only_updated": i,
+                            "embeddings_indexed": 0,
+                            "cancelled": True,
+                        }
+                    self.storage.update_notes_mod_batch(mod_only_updates[i : i + 2000])
 
-                    texts_for_ai.append(combined or "empty")
-                    valid_batch_meta.append((nid, active_model_id, c_hash))
-
-                if texts_for_ai:
-                    vectors = self.ai_client.get_embeddings(
-                        texts=texts_for_ai,
-                        model=self.config.embed_model,
-                        base_url=self.config.embed_base_url,
-                        api_key=self.config.embed_api_key,
-                        batch_size=batch_size,
-                    )
-
-                    save_batch = []
-                    for (nid, model_id, chash), vec in zip(valid_batch_meta, vectors):
-                        save_batch.append((nid, model_id, chash, len(vec), vec))
-
-                    # Instant commit to SQLite!
-                    self.storage.save_embeddings_batch(save_batch)
-                    embedded_count += len(save_batch)
-
+            # Step 2: Batch update text and FTS
+            if needs_text_nids:
                 if progress_callback:
-                    pct = int(embedded_count / total_to_embed * 100)
                     progress_callback(
-                        embedded_count,
-                        total_to_embed,
-                        f"Indicizzazione vettori: {embedded_count}/{total_to_embed} ({pct}%)",
+                        0,
+                        len(needs_text_nids),
+                        f"Aggiornamento testo ed indice FTS per {len(needs_text_nids)} note...",
                     )
 
-        log_info(
-            "indexer",
-            f"index_selected_decks finished total={len(nids)} text_indexed={len(needs_text_nids)} embeddings_indexed={embedded_count} in {time.monotonic() - t0:.2f}s",
-        )
-        return {
-            "total": len(nids),
-            "text_indexed": len(needs_text_nids),
-            "embeddings_indexed": embedded_count,
-            "cancelled": False,
-        }
+                text_batch = []
+                for nid in needs_text_nids:
+                    if nid in notes_raw_data:
+                        mid, note_mod, content_hash, clean_text, clean_tags_str = notes_raw_data[nid]
+                        text_batch.append((nid, mid, note_mod, content_hash, clean_text, clean_tags_str))
+
+                # Commit text updates in chunks of 500 with visible progress
+                for i in range(0, len(text_batch), 500):
+                    if cancel_check and cancel_check():
+                        return {
+                            "total": len(nids),
+                            "text_indexed": i,
+                            "mod_only_updated": len(mod_only_updates),
+                            "embeddings_indexed": 0,
+                            "cancelled": True,
+                        }
+                    self.storage.upsert_notes_content_batch(text_batch[i : i + 500])
+                    if progress_callback:
+                        done_text = min(i + 500, len(text_batch))
+                        progress_callback(
+                            done_text,
+                            len(text_batch),
+                            f"Aggiornamento testo ed indice FTS: {done_text}/{len(text_batch)}...",
+                        )
+
+            # Step 3: Compute missing embeddings for active model
+            total_to_embed = len(needs_embed_nids)
+            embedded_count = 0
+
+            if total_to_embed > 0:
+                # We need the clean text for these notes
+                notes_content = self.storage.get_notes_content(needs_embed_nids)
+
+                for i in range(0, total_to_embed, batch_size):
+                    if cancel_check and cancel_check():
+                        log_warning(
+                            "indexer",
+                            f"Indexing cancelled at {embedded_count}/{total_to_embed} embeddings ({time.monotonic() - t0:.2f}s)",
+                        )
+                        return {
+                            "total": len(nids),
+                            "text_indexed": len(needs_text_nids),
+                            "mod_only_updated": len(mod_only_updates),
+                            "embeddings_indexed": embedded_count,
+                            "cancelled": True,
+                        }
+
+                    batch_nids = needs_embed_nids[i : i + batch_size]
+                    texts_for_ai: List[str] = []
+                    valid_batch_meta: List[Tuple[int, str, str]] = []
+
+                    for nid in batch_nids:
+                        note_info = notes_content.get(nid)
+                        if not note_info:
+                            continue
+                        c_text = note_info["clean_text"]
+                        c_tags = note_info["clean_tags"]
+                        c_hash = note_info["content_hash"]
+
+                        # Truncate to reasonable character limit (e.g., 2000 chars) for embeddings
+                        combined = f"{c_text}\n{c_tags}".strip()
+                        if len(combined) > 2000:
+                            combined = combined[:2000]
+
+                        texts_for_ai.append(combined or "empty")
+                        valid_batch_meta.append((nid, active_model_id, c_hash))
+
+                    if texts_for_ai:
+                        vectors = self.ai_client.get_embeddings(
+                            texts=texts_for_ai,
+                            model=self.config.embed_model,
+                            base_url=self.config.embed_base_url,
+                            api_key=self.config.embed_api_key,
+                            batch_size=batch_size,
+                        )
+
+                        save_batch = []
+                        for (nid, model_id, chash), vec in zip(valid_batch_meta, vectors):
+                            save_batch.append((nid, model_id, chash, len(vec), vec))
+
+                        # Instant commit to SQLite!
+                        self.storage.save_embeddings_batch(save_batch)
+                        embedded_count += len(save_batch)
+
+                    if progress_callback:
+                        pct = int(embedded_count / total_to_embed * 100)
+                        progress_callback(
+                            embedded_count,
+                            total_to_embed,
+                            f"Indicizzazione vettori: {embedded_count}/{total_to_embed} ({pct}%)",
+                        )
+
+            log_info(
+                "indexer",
+                f"index_selected_decks finished total={len(nids)} text_indexed={len(needs_text_nids)} mod_only={len(mod_only_updates)} embeddings_indexed={embedded_count} in {time.monotonic() - t0:.2f}s",
+            )
+            return {
+                "total": len(nids),
+                "text_indexed": len(needs_text_nids),
+                "mod_only_updated": len(mod_only_updates),
+                "embeddings_indexed": embedded_count,
+                "cancelled": False,
+            }
+        finally:
+            with _INDEXING_LOCKS_GUARD:
+                _ACTIVE_INDEXING_PATHS.discard(lock_key)
+            idx_lock.release()
 
 
 def collect_presearch_data(

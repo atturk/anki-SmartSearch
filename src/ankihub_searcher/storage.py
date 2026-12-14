@@ -15,10 +15,24 @@ import os
 import re
 import sqlite3
 import struct
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Generator, List, Optional, Sequence, Set, Tuple
+
+_DB_LOCKS_GUARD = threading.Lock()
+_DB_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _get_db_lock(db_path: str) -> threading.RLock:
+    key = db_path if db_path == ":memory:" else os.path.abspath(db_path)
+    with _DB_LOCKS_GUARD:
+        lock = _DB_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_LOCKS[key] = lock
+        return lock
 
 try:
     import numpy as np  # type: ignore
@@ -107,6 +121,7 @@ class SearchDatabase:
 
         self.db_path = db_path
         os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+        self._write_lock = _get_db_lock(self.db_path)
         self._init_db()
 
     @staticmethod
@@ -133,9 +148,9 @@ class SearchDatabase:
 
     @contextmanager
     def _get_connection(self) -> Generator[sqlite3.Connection, None, None]:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         try:
@@ -144,87 +159,107 @@ class SearchDatabase:
             conn.close()
 
     def _init_db(self) -> None:
-        with self._get_connection() as conn:
-            # 1. Notes content table
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS notes_content (
-                    nid INTEGER PRIMARY KEY,
-                    mid INTEGER NOT NULL,
-                    note_mod INTEGER NOT NULL,
-                    content_hash TEXT NOT NULL,
-                    clean_text TEXT NOT NULL,
-                    clean_tags TEXT NOT NULL
+        with self._write_lock:
+            with self._get_connection() as conn:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                # 1. Notes content table
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS notes_content (
+                        nid INTEGER PRIMARY KEY,
+                        mid INTEGER NOT NULL,
+                        note_mod INTEGER NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        clean_text TEXT NOT NULL,
+                        clean_tags TEXT NOT NULL
+                    )
+                    """
                 )
-                """
-            )
 
-            # 2. Virtual FTS5 table
-            conn.execute(
-                """
-                CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
-                    nid UNINDEXED,
-                    clean_text,
-                    clean_tags,
-                    tokenize='unicode61'
+                # 2. Virtual FTS5 table (explicitly aligned with rowid = nid for fast updates/deletes)
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+                        nid UNINDEXED,
+                        clean_text,
+                        clean_tags,
+                        tokenize='unicode61'
+                    )
+                    """
                 )
-                """
-            )
 
-            # 3. Model-scoped embeddings table
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS note_embeddings (
-                    nid INTEGER NOT NULL,
-                    model_id TEXT NOT NULL,
-                    content_hash TEXT NOT NULL,
-                    dim INTEGER NOT NULL,
-                    vector_blob BLOB NOT NULL,
-                    PRIMARY KEY (nid, model_id)
+                # 3. Model-scoped embeddings table
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS note_embeddings (
+                        nid INTEGER NOT NULL,
+                        model_id TEXT NOT NULL,
+                        content_hash TEXT NOT NULL,
+                        dim INTEGER NOT NULL,
+                        vector_blob BLOB NOT NULL,
+                        PRIMARY KEY (nid, model_id)
+                    )
+                    """
                 )
-                """
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_embeddings_model ON note_embeddings(model_id)"
-            )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_embeddings_model ON note_embeddings(model_id)"
+                )
 
-            # 4. Run history table
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS run_history (
-                    run_id TEXT PRIMARY KEY,
-                    created_at INTEGER NOT NULL,
-                    deck_name TEXT NOT NULL,
-                    filtered_did INTEGER,
-                    source_decks_json TEXT NOT NULL,
-                    unit_title TEXT NOT NULL,
-                    unit_preview TEXT NOT NULL,
-                    total_matched_cids_json TEXT NOT NULL,
-                    newly_unsuspended_cids_json TEXT NOT NULL,
-                    rolled_back INTEGER DEFAULT 0,
-                    already_active_cids_json TEXT DEFAULT '[]',
-                    concept_coverage_json TEXT DEFAULT '[]',
-                    unit_error TEXT DEFAULT '',
-                    profile TEXT NOT NULL DEFAULT '',
-                    search_id TEXT NOT NULL DEFAULT ''
+                # 4. Run history table
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS run_history (
+                        run_id TEXT PRIMARY KEY,
+                        created_at INTEGER NOT NULL,
+                        deck_name TEXT NOT NULL,
+                        filtered_did INTEGER,
+                        source_decks_json TEXT NOT NULL,
+                        unit_title TEXT NOT NULL,
+                        unit_preview TEXT NOT NULL,
+                        total_matched_cids_json TEXT NOT NULL,
+                        newly_unsuspended_cids_json TEXT NOT NULL,
+                        rolled_back INTEGER DEFAULT 0,
+                        already_active_cids_json TEXT DEFAULT '[]',
+                        concept_coverage_json TEXT DEFAULT '[]',
+                        unit_error TEXT DEFAULT '',
+                        profile TEXT NOT NULL DEFAULT '',
+                        search_id TEXT NOT NULL DEFAULT ''
+                    )
+                    """
                 )
-                """
-            )
-            # Seamless schema migration for pre-0.1.1 / pre-0.3.0 / pre-0.4.0 databases
-            cur = conn.cursor()
-            cur.execute("PRAGMA table_info(run_history)")
-            existing_cols = {row["name"] for row in cur.fetchall()}
-            if "already_active_cids_json" not in existing_cols:
-                conn.execute("ALTER TABLE run_history ADD COLUMN already_active_cids_json TEXT DEFAULT '[]'")
-            if "concept_coverage_json" not in existing_cols:
-                conn.execute("ALTER TABLE run_history ADD COLUMN concept_coverage_json TEXT DEFAULT '[]'")
-            if "unit_error" not in existing_cols:
-                conn.execute("ALTER TABLE run_history ADD COLUMN unit_error TEXT DEFAULT ''")
-            if "profile" not in existing_cols:
-                conn.execute("ALTER TABLE run_history ADD COLUMN profile TEXT NOT NULL DEFAULT ''")
-            if "search_id" not in existing_cols:
-                conn.execute("ALTER TABLE run_history ADD COLUMN search_id TEXT NOT NULL DEFAULT ''")
-            conn.commit()
+                # Seamless schema migration for pre-0.1.1 / pre-0.3.0 / pre-0.4.0 databases
+                cur = conn.cursor()
+                cur.execute("PRAGMA table_info(run_history)")
+                existing_cols = {row["name"] for row in cur.fetchall()}
+                if "already_active_cids_json" not in existing_cols:
+                    conn.execute("ALTER TABLE run_history ADD COLUMN already_active_cids_json TEXT DEFAULT '[]'")
+                if "concept_coverage_json" not in existing_cols:
+                    conn.execute("ALTER TABLE run_history ADD COLUMN concept_coverage_json TEXT DEFAULT '[]'")
+                if "unit_error" not in existing_cols:
+                    conn.execute("ALTER TABLE run_history ADD COLUMN unit_error TEXT DEFAULT ''")
+                if "profile" not in existing_cols:
+                    conn.execute("ALTER TABLE run_history ADD COLUMN profile TEXT NOT NULL DEFAULT ''")
+                if "search_id" not in existing_cols:
+                    conn.execute("ALTER TABLE run_history ADD COLUMN search_id TEXT NOT NULL DEFAULT ''")
+
+                # One-time FTS5 alignment migration: ensure notes_fts.rowid == notes_content.nid
+                # so DELETE FROM notes_fts WHERE rowid = ? is O(log N) instead of full-table scan.
+                user_version = int(cur.execute("PRAGMA user_version").fetchone()[0])
+                if user_version < 2:
+                    has_misaligned = cur.execute("SELECT 1 FROM notes_fts WHERE rowid != nid LIMIT 1").fetchone() is not None
+                    content_cnt = int(cur.execute("SELECT COUNT(*) FROM notes_content").fetchone()[0])
+                    fts_cnt = int(cur.execute("SELECT COUNT(*) FROM notes_fts").fetchone()[0])
+                    if has_misaligned or (content_cnt > 0 and fts_cnt != content_cnt):
+                        conn.execute("DELETE FROM notes_fts")
+                        conn.execute(
+                            """
+                            INSERT INTO notes_fts (rowid, nid, clean_text, clean_tags)
+                            SELECT nid, nid, clean_text, clean_tags FROM notes_content
+                            """
+                        )
+                    conn.execute("PRAGMA user_version = 2")
+
+                conn.commit()
 
     # ---------------- Note Content & FTS Operations ----------------
 
@@ -239,32 +274,45 @@ class SearchDatabase:
         if not notes_data:
             return
 
-        with self._get_connection() as conn:
-            # Upsert into notes_content
-            conn.executemany(
-                """
-                INSERT INTO notes_content (nid, mid, note_mod, content_hash, clean_text, clean_tags)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(nid) DO UPDATE SET
-                    mid=excluded.mid,
-                    note_mod=excluded.note_mod,
-                    content_hash=excluded.content_hash,
-                    clean_text=excluded.clean_text,
-                    clean_tags=excluded.clean_tags
-                """,
-                notes_data,
-            )
+        with self._write_lock:
+            with self._get_connection() as conn:
+                # Upsert into notes_content
+                conn.executemany(
+                    """
+                    INSERT INTO notes_content (nid, mid, note_mod, content_hash, clean_text, clean_tags)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(nid) DO UPDATE SET
+                        mid=excluded.mid,
+                        note_mod=excluded.note_mod,
+                        content_hash=excluded.content_hash,
+                        clean_text=excluded.clean_text,
+                        clean_tags=excluded.clean_tags
+                    """,
+                    notes_data,
+                )
 
-            # Delete old FTS entries then insert new
-            nids = [(x[0],) for x in notes_data]
-            conn.executemany("DELETE FROM notes_fts WHERE nid = ?", nids)
+                # Delete old FTS entries by integer rowid (= nid), then insert with explicit rowid
+                nids = [(int(x[0]),) for x in notes_data]
+                conn.executemany("DELETE FROM notes_fts WHERE rowid = ?", nids)
 
-            fts_data = [(x[0], x[4], x[5]) for x in notes_data]
-            conn.executemany(
-                "INSERT INTO notes_fts (nid, clean_text, clean_tags) VALUES (?, ?, ?)",
-                fts_data,
-            )
-            conn.commit()
+                fts_data = [(int(x[0]), int(x[0]), x[4], x[5]) for x in notes_data]
+                conn.executemany(
+                    "INSERT INTO notes_fts (rowid, nid, clean_text, clean_tags) VALUES (?, ?, ?, ?)",
+                    fts_data,
+                )
+                conn.commit()
+
+    def update_notes_mod_batch(self, mod_updates: List[Tuple[int, int]]) -> None:
+        """Updates only note_mod for notes whose cleaned content_hash did not change."""
+        if not mod_updates:
+            return
+        with self._write_lock:
+            with self._get_connection() as conn:
+                conn.executemany(
+                    "UPDATE notes_content SET note_mod = ? WHERE nid = ?",
+                    [(int(mod), int(nid)) for nid, mod in mod_updates],
+                )
+                conn.commit()
 
     def get_stored_notes_mod_map(self) -> Dict[int, Tuple[int, str]]:
         """Returns {nid: (note_mod, content_hash)} for fast incremental checks."""
@@ -272,6 +320,59 @@ class SearchDatabase:
             cur = conn.cursor()
             cur.execute("SELECT nid, note_mod, content_hash FROM notes_content")
             return {row["nid"]: (row["note_mod"], row["content_hash"]) for row in cur.fetchall()}
+
+    def classify_notes_for_indexing(
+        self,
+        notes_meta: Dict[int, Tuple[int, str]],
+        active_model_id: str,
+    ) -> Tuple[List[int], List[int], List[Tuple[int, int]]]:
+        """Classifies target notes against stored DB records.
+
+        notes_meta: {nid: (note_mod, content_hash)}
+        Returns:
+            (needs_text_nids, needs_embedding_nids, mod_only_updates)
+            where mod_only_updates is [(nid, cur_mod), ...] for notes whose mod changed
+            without affecting clean_text/clean_tags content_hash.
+        """
+        if not notes_meta:
+            return [], [], []
+
+        with self._get_connection() as conn:
+            all_target_nids = list(notes_meta.keys())
+            cur = conn.cursor()
+            cur.execute("SELECT nid, note_mod, content_hash FROM notes_content")
+            stored_content = {row["nid"]: (row["note_mod"], row["content_hash"]) for row in cur.fetchall()}
+
+            cur.execute(
+                "SELECT nid, content_hash FROM note_embeddings WHERE model_id = ?",
+                (active_model_id,),
+            )
+            stored_embeddings = {row["nid"]: row["content_hash"] for row in cur.fetchall()}
+
+        needs_text: List[int] = []
+        needs_embedding: List[int] = []
+        mod_only_updates: List[Tuple[int, int]] = []
+
+        for nid in all_target_nids:
+            cur_mod, cur_hash = notes_meta[nid]
+            embed_stale = (nid not in stored_embeddings) or (stored_embeddings[nid] != cur_hash)
+
+            if nid not in stored_content:
+                needs_text.append(nid)
+                if embed_stale:
+                    needs_embedding.append(nid)
+                continue
+
+            saved_mod, saved_hash = stored_content[nid]
+            if saved_hash != cur_hash:
+                needs_text.append(nid)
+            elif saved_mod != cur_mod:
+                mod_only_updates.append((nid, cur_mod))
+
+            if embed_stale:
+                needs_embedding.append(nid)
+
+        return needs_text, needs_embedding, mod_only_updates
 
     def get_notes_needing_indexing(
         self,
@@ -284,45 +385,7 @@ class SearchDatabase:
         Returns:
             (needs_text_nids, needs_embedding_nids)
         """
-        if not notes_meta:
-            return [], []
-
-        with self._get_connection() as conn:
-            all_target_nids = list(notes_meta.keys())
-            # Read existing notes_content
-            cur = conn.cursor()
-            cur.execute("SELECT nid, note_mod, content_hash FROM notes_content")
-            stored_content = {row["nid"]: (row["note_mod"], row["content_hash"]) for row in cur.fetchall()}
-
-            # Read existing embeddings for active_model_id
-            cur.execute(
-                "SELECT nid, content_hash FROM note_embeddings WHERE model_id = ?",
-                (active_model_id,),
-            )
-            stored_embeddings = {row["nid"]: row["content_hash"] for row in cur.fetchall()}
-
-        needs_text: List[int] = []
-        needs_embedding: List[int] = []
-
-        for nid in all_target_nids:
-            cur_mod, cur_hash = notes_meta[nid]
-
-            # Text check
-            if nid not in stored_content:
-                needs_text.append(nid)
-                needs_embedding.append(nid)
-                continue
-
-            saved_mod, saved_hash = stored_content[nid]
-            if saved_mod != cur_mod or saved_hash != cur_hash:
-                needs_text.append(nid)
-                needs_embedding.append(nid)
-                continue
-
-            # Embedding check for active model
-            if nid not in stored_embeddings or stored_embeddings[nid] != cur_hash:
-                needs_embedding.append(nid)
-
+        needs_text, needs_embedding, _ = self.classify_notes_for_indexing(notes_meta, active_model_id)
         return needs_text, needs_embedding
 
     def get_notes_content(self, nids: Sequence[int]) -> Dict[int, Dict[str, Any]]:
@@ -372,19 +435,20 @@ class SearchDatabase:
             blob = pack_vector(vec)
             packed_records.append((nid, model_id, content_hash, dim, blob))
 
-        with self._get_connection() as conn:
-            conn.executemany(
-                """
-                INSERT INTO note_embeddings (nid, model_id, content_hash, dim, vector_blob)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(nid, model_id) DO UPDATE SET
-                    content_hash=excluded.content_hash,
-                    dim=excluded.dim,
-                    vector_blob=excluded.vector_blob
-                """,
-                packed_records,
-            )
-            conn.commit()
+        with self._write_lock:
+            with self._get_connection() as conn:
+                conn.executemany(
+                    """
+                    INSERT INTO note_embeddings (nid, model_id, content_hash, dim, vector_blob)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(nid, model_id) DO UPDATE SET
+                        content_hash=excluded.content_hash,
+                        dim=excluded.dim,
+                        vector_blob=excluded.vector_blob
+                    """,
+                    packed_records,
+                )
+                conn.commit()
 
     def load_embeddings_for_notes(
         self,
@@ -534,52 +598,55 @@ class SearchDatabase:
 
     def delete_embeddings_for_model(self, model_id: str) -> int:
         """Deletes all cached embeddings for a specific model."""
-        with self._get_connection() as conn:
-            cur = conn.cursor()
-            cur.execute("DELETE FROM note_embeddings WHERE model_id = ?", (model_id,))
-            conn.commit()
-            return cur.rowcount
+        with self._write_lock:
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute("DELETE FROM note_embeddings WHERE model_id = ?", (model_id,))
+                conn.commit()
+                return cur.rowcount
 
     def delete_inactive_models(self, active_model_id: str) -> int:
         """Deletes all cached embeddings for models other than active_model_id."""
-        with self._get_connection() as conn:
-            cur = conn.cursor()
-            cur.execute("DELETE FROM note_embeddings WHERE model_id != ?", (active_model_id,))
-            conn.commit()
-            return cur.rowcount
+        with self._write_lock:
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute("DELETE FROM note_embeddings WHERE model_id != ?", (active_model_id,))
+                conn.commit()
+                return cur.rowcount
 
     def merge_external_db(self, external_db_path: str) -> Dict[str, int]:
         """Merges notes_content and note_embeddings from an external ankihub_searcher.db file."""
         if not os.path.exists(external_db_path):
             raise FileNotFoundError(f"Database file not found: {external_db_path}")
 
-        with self._get_connection() as conn:
-            cur = conn.cursor()
-            cur.execute("ATTACH DATABASE ? AS ext_db", (external_db_path,))
-            try:
-                cur.execute(
-                    """
-                    INSERT OR IGNORE INTO notes_content (nid, mid, note_mod, content_hash, clean_text, clean_tags)
-                    SELECT nid, mid, note_mod, content_hash, clean_text, clean_tags FROM ext_db.notes_content
-                    """
-                )
-                notes_merged = cur.rowcount
+        with self._write_lock:
+            with self._get_connection() as conn:
+                cur = conn.cursor()
+                cur.execute("ATTACH DATABASE ? AS ext_db", (external_db_path,))
+                try:
+                    cur.execute(
+                        """
+                        INSERT OR IGNORE INTO notes_content (nid, mid, note_mod, content_hash, clean_text, clean_tags)
+                        SELECT nid, mid, note_mod, content_hash, clean_text, clean_tags FROM ext_db.notes_content
+                        """
+                    )
+                    notes_merged = cur.rowcount
 
-                cur.execute(
-                    """
-                    INSERT INTO note_embeddings (nid, model_id, content_hash, dim, vector_blob)
-                    SELECT nid, model_id, content_hash, dim, vector_blob FROM ext_db.note_embeddings
-                    WHERE true
-                    ON CONFLICT(nid, model_id) DO UPDATE SET
-                        content_hash=excluded.content_hash,
-                        dim=excluded.dim,
-                        vector_blob=excluded.vector_blob
-                    """
-                )
-                embeddings_merged = cur.rowcount
-                conn.commit()
-            finally:
-                cur.execute("DETACH DATABASE ext_db")
+                    cur.execute(
+                        """
+                        INSERT INTO note_embeddings (nid, model_id, content_hash, dim, vector_blob)
+                        SELECT nid, model_id, content_hash, dim, vector_blob FROM ext_db.note_embeddings
+                        WHERE true
+                        ON CONFLICT(nid, model_id) DO UPDATE SET
+                            content_hash=excluded.content_hash,
+                            dim=excluded.dim,
+                            vector_blob=excluded.vector_blob
+                        """
+                    )
+                    embeddings_merged = cur.rowcount
+                    conn.commit()
+                finally:
+                    cur.execute("DETACH DATABASE ext_db")
 
         return {"notes_merged": max(0, notes_merged), "embeddings_merged": max(0, embeddings_merged)}
 
@@ -677,7 +744,7 @@ class SearchDatabase:
                         """
                         SELECT f.nid, bm25(notes_fts, 1.0, 1.5) as score
                         FROM notes_fts f
-                        JOIN temp_fts_cand c ON f.nid = c.nid
+                        JOIN temp_fts_cand c ON f.rowid = c.nid
                         WHERE notes_fts MATCH ?
                         ORDER BY score ASC
                         LIMIT ?
@@ -730,44 +797,45 @@ class SearchDatabase:
 
     def save_run(self, record: RunRecord) -> None:
         """Saves a run record to run_history."""
-        with self._get_connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO run_history (
-                    run_id, created_at, deck_name, filtered_did, source_decks_json,
-                    unit_title, unit_preview, total_matched_cids_json,
-                    newly_unsuspended_cids_json, rolled_back, already_active_cids_json,
-                    concept_coverage_json, unit_error, profile, search_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id) DO UPDATE SET
-                    deck_name=excluded.deck_name,
-                    filtered_did=excluded.filtered_did,
-                    rolled_back=excluded.rolled_back,
-                    already_active_cids_json=excluded.already_active_cids_json,
-                    concept_coverage_json=excluded.concept_coverage_json,
-                    unit_error=excluded.unit_error,
-                    profile=excluded.profile,
-                    search_id=excluded.search_id
-                """,
-                (
-                    record.run_id,
-                    record.created_at,
-                    record.deck_name,
-                    record.filtered_did,
-                    json.dumps(record.source_decks),
-                    record.unit_title,
-                    record.unit_preview,
-                    json.dumps(record.total_matched_cids),
-                    json.dumps(record.newly_unsuspended_cids),
-                    record.rolled_back,
-                    json.dumps(record.already_active_cids),
-                    json.dumps(record.concept_coverage, ensure_ascii=False),
-                    record.unit_error,
-                    record.profile,
-                    record.search_id,
-                ),
-            )
-            conn.commit()
+        with self._write_lock:
+            with self._get_connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO run_history (
+                        run_id, created_at, deck_name, filtered_did, source_decks_json,
+                        unit_title, unit_preview, total_matched_cids_json,
+                        newly_unsuspended_cids_json, rolled_back, already_active_cids_json,
+                        concept_coverage_json, unit_error, profile, search_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        deck_name=excluded.deck_name,
+                        filtered_did=excluded.filtered_did,
+                        rolled_back=excluded.rolled_back,
+                        already_active_cids_json=excluded.already_active_cids_json,
+                        concept_coverage_json=excluded.concept_coverage_json,
+                        unit_error=excluded.unit_error,
+                        profile=excluded.profile,
+                        search_id=excluded.search_id
+                    """,
+                    (
+                        record.run_id,
+                        record.created_at,
+                        record.deck_name,
+                        record.filtered_did,
+                        json.dumps(record.source_decks),
+                        record.unit_title,
+                        record.unit_preview,
+                        json.dumps(record.total_matched_cids),
+                        json.dumps(record.newly_unsuspended_cids),
+                        record.rolled_back,
+                        json.dumps(record.already_active_cids),
+                        json.dumps(record.concept_coverage, ensure_ascii=False),
+                        record.unit_error,
+                        record.profile,
+                        record.search_id,
+                    ),
+                )
+                conn.commit()
 
     def get_runs(self, profile: Optional[str] = None, limit: Optional[int] = None) -> List[RunRecord]:
         """Retrieves past runs sorted by created_at DESC.
@@ -912,15 +980,17 @@ class SearchDatabase:
 
     def mark_run_rolled_back(self, run_id: str) -> None:
         """Marks a run as rolled back."""
-        with self._get_connection() as conn:
-            conn.execute("UPDATE run_history SET rolled_back = 1 WHERE run_id = ?", (run_id,))
-            conn.commit()
+        with self._write_lock:
+            with self._get_connection() as conn:
+                conn.execute("UPDATE run_history SET rolled_back = 1 WHERE run_id = ?", (run_id,))
+                conn.commit()
 
     def delete_run(self, run_id: str) -> None:
         """Deletes a run record from history."""
-        with self._get_connection() as conn:
-            conn.execute("DELETE FROM run_history WHERE run_id = ?", (run_id,))
-            conn.commit()
+        with self._write_lock:
+            with self._get_connection() as conn:
+                conn.execute("DELETE FROM run_history WHERE run_id = ?", (run_id,))
+                conn.commit()
 
     def export_database(self, target_file_path: str) -> None:
         """Safely exports the entire SQLite database to a target file."""
@@ -939,43 +1009,44 @@ class SearchDatabase:
         if not os.path.exists(source_file_path):
             raise FileNotFoundError(f"Source file not found: {source_file_path}")
 
-        with self._get_connection() as conn:
-            conn.execute("ATTACH DATABASE ? AS src_db", (source_file_path,))
-            try:
-                cur = conn.execute(
-                    """
-                    INSERT INTO notes_content (nid, mid, note_mod, content_hash, clean_text, clean_tags)
-                    SELECT nid, mid, note_mod, content_hash, clean_text, clean_tags FROM src_db.notes_content
-                    ON CONFLICT(nid) DO UPDATE SET
-                        mid=excluded.mid,
-                        note_mod=excluded.note_mod,
-                        content_hash=excluded.content_hash,
-                        clean_text=excluded.clean_text,
-                        clean_tags=excluded.clean_tags
-                    """
-                )
-                notes_imported = cur.rowcount
+        with self._write_lock:
+            with self._get_connection() as conn:
+                conn.execute("ATTACH DATABASE ? AS src_db", (source_file_path,))
+                try:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO notes_content (nid, mid, note_mod, content_hash, clean_text, clean_tags)
+                        SELECT nid, mid, note_mod, content_hash, clean_text, clean_tags FROM src_db.notes_content
+                        ON CONFLICT(nid) DO UPDATE SET
+                            mid=excluded.mid,
+                            note_mod=excluded.note_mod,
+                            content_hash=excluded.content_hash,
+                            clean_text=excluded.clean_text,
+                            clean_tags=excluded.clean_tags
+                        """
+                    )
+                    notes_imported = cur.rowcount
 
-                conn.execute("DELETE FROM notes_fts WHERE nid IN (SELECT nid FROM src_db.notes_content)")
-                conn.execute(
-                    """
-                    INSERT INTO notes_fts (nid, clean_text, clean_tags)
-                    SELECT nid, clean_text, clean_tags FROM src_db.notes_content
-                    """
-                )
+                    conn.execute("DELETE FROM notes_fts WHERE rowid IN (SELECT nid FROM src_db.notes_content)")
+                    conn.execute(
+                        """
+                        INSERT INTO notes_fts (rowid, nid, clean_text, clean_tags)
+                        SELECT nid, nid, clean_text, clean_tags FROM src_db.notes_content
+                        """
+                    )
 
-                cur_emb = conn.execute(
-                    """
-                    INSERT INTO note_embeddings (nid, model_id, content_hash, dim, vector_blob)
-                    SELECT nid, model_id, content_hash, dim, vector_blob FROM src_db.note_embeddings
-                    ON CONFLICT(nid, model_id) DO UPDATE SET
-                        content_hash=excluded.content_hash,
-                        dim=excluded.dim,
-                        vector_blob=excluded.vector_blob
-                    """
-                )
-                embeddings_imported = cur_emb.rowcount
-                conn.commit()
-                return {"notes_imported": notes_imported, "embeddings_imported": embeddings_imported}
-            finally:
-                conn.execute("DETACH DATABASE src_db")
+                    cur_emb = conn.execute(
+                        """
+                        INSERT INTO note_embeddings (nid, model_id, content_hash, dim, vector_blob)
+                        SELECT nid, model_id, content_hash, dim, vector_blob FROM src_db.note_embeddings
+                        ON CONFLICT(nid, model_id) DO UPDATE SET
+                            content_hash=excluded.content_hash,
+                            dim=excluded.dim,
+                            vector_blob=excluded.vector_blob
+                        """
+                    )
+                    embeddings_imported = cur_emb.rowcount
+                    conn.commit()
+                    return {"notes_imported": notes_imported, "embeddings_imported": embeddings_imported}
+                finally:
+                    conn.execute("DETACH DATABASE src_db")

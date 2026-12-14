@@ -4624,3 +4624,298 @@ class TestV061BackgroundAndDebugLog(unittest.TestCase):
         viewer._clear_log()
         self.assertEqual(read_log_text(), "")
         col.conn.close()
+
+
+class TestV063IndexingConcurrencyAndFTS(unittest.TestCase):
+    """v0.6.3: skip re-embedding when hash is unchanged, FTS5 rowid=nid migration, DB lock protection."""
+
+    def test_mod_change_with_unchanged_hash_skips_fts_and_reembedding(self):
+        from ankihub_searcher.indexer import DeckIndexer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = SearchDatabase(os.path.join(tmpdir, "v063_hash.db"))
+            col = MockAnkiCol()
+            col.models.all_names_and_ids.return_value = [{"id": 1, "name": "Cloze"}]
+            col.models.get.return_value = {
+                "id": 1,
+                "name": "Cloze",
+                "flds": [{"name": "Text"}, {"name": "Extra"}, {"name": "Sketchy"}],
+            }
+
+            nid = 701
+            col.conn.execute(
+                "INSERT INTO notes (id, mid, mod, flds, tags) VALUES (?, ?, ?, ?, ?)",
+                (
+                    nid,
+                    1,
+                    100,
+                    "Mitochondrial beta oxidation\x1fProduces NADH\x1f<img src='sketchy.png'>",
+                    "#AK_Step1_v12::#Biochemistry::Metabolism",
+                ),
+            )
+            col.conn.execute("INSERT INTO cards (id, nid, did, queue) VALUES (1701, ?, 100, -1)", (nid,))
+            col.conn.commit()
+
+            cfg = ConfigManager(
+                selected_decks=["AnKing Step Deck"],
+                embed_provider="lm_studio",
+                embed_model="qwen-test",
+                index_tags=True,
+            )
+            embed_calls = []
+
+            def fake_get_embeddings(texts, **kwargs):
+                embed_calls.append(list(texts))
+                return [[1.0, 0.0, 0.0] for _ in texts]
+
+            ai_client = MagicMock()
+            ai_client.get_embeddings.side_effect = fake_get_embeddings
+            indexer = DeckIndexer(cfg, db, ai_client)
+
+            # 1. Initial indexing -> 1 text + 1 embedding
+            res1 = indexer.index_selected_decks(col, selected_deck_names=["AnKing Step Deck"])
+            self.assertEqual(res1["text_indexed"], 1)
+            self.assertEqual(res1["embeddings_indexed"], 1)
+            self.assertEqual(len(embed_calls), 1)
+
+            # 2. Bump mod + touch unindexed field + boilerplate tag only -> hash unchanged, no re-embed!
+            col.conn.execute(
+                "UPDATE notes SET mod = ?, flds = ?, tags = ? WHERE id = ?",
+                (
+                    200,
+                    "Mitochondrial beta oxidation\x1fProduces NADH\x1fUpdated media link",
+                    "#AK_Step1_v12::#Biochemistry::Metabolism #AK_Step1_v12::#AMBOSS::abc123",
+                    nid,
+                ),
+            )
+            col.conn.commit()
+
+            res2 = indexer.index_selected_decks(col, selected_deck_names=["AnKing Step Deck"])
+            self.assertEqual(res2["text_indexed"], 0)
+            self.assertEqual(res2["mod_only_updated"], 1)
+            self.assertEqual(res2["embeddings_indexed"], 0)
+            self.assertEqual(len(embed_calls), 1)
+
+            # 3. Subsequent run -> completely clean, zero updates
+            res3 = indexer.index_selected_decks(col, selected_deck_names=["AnKing Step Deck"])
+            self.assertEqual(res3["text_indexed"], 0)
+            self.assertEqual(res3["mod_only_updated"], 0)
+            self.assertEqual(res3["embeddings_indexed"], 0)
+            self.assertEqual(len(embed_calls), 1)
+
+            # 4. Real change in indexed Text field -> re-indexes text + recomputes embedding
+            col.conn.execute(
+                "UPDATE notes SET mod = ?, flds = ? WHERE id = ?",
+                (
+                    300,
+                    "Carnitine shuttle imports long-chain fatty acids\x1fProduces NADH\x1fUpdated media link",
+                    nid,
+                ),
+            )
+            col.conn.commit()
+
+            res4 = indexer.index_selected_decks(col, selected_deck_names=["AnKing Step Deck"])
+            self.assertEqual(res4["text_indexed"], 1)
+            self.assertEqual(res4["embeddings_indexed"], 1)
+            self.assertEqual(len(embed_calls), 2)
+            col.conn.close()
+
+    def test_fts5_rowid_migration_from_legacy_misaligned_db(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "legacy_fts.db")
+            legacy_nid = 1648405004379
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE notes_content (
+                    nid INTEGER PRIMARY KEY,
+                    mid INTEGER NOT NULL,
+                    note_mod INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    clean_text TEXT NOT NULL,
+                    clean_tags TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE notes_fts USING fts5(
+                    nid UNINDEXED,
+                    clean_text,
+                    clean_tags,
+                    tokenize='unicode61'
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO notes_content VALUES (?, 1, 10, 'h1', 'troponin release in infarction', 'Cardio')",
+                (legacy_nid,),
+            )
+            # Simulate legacy auto-assigned rowid=1 instead of rowid=legacy_nid
+            conn.execute(
+                "INSERT INTO notes_fts (rowid, nid, clean_text, clean_tags) VALUES (1, ?, 'troponin release in infarction', 'Cardio')",
+                (legacy_nid,),
+            )
+            conn.execute("PRAGMA user_version = 0")
+            conn.commit()
+            conn.close()
+
+            db = SearchDatabase(db_path)
+            with db._get_connection() as check_conn:
+                uv = check_conn.execute("PRAGMA user_version").fetchone()[0]
+                self.assertEqual(uv, 2)
+                rows = check_conn.execute("SELECT rowid, nid FROM notes_fts").fetchall()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["rowid"], legacy_nid)
+                self.assertEqual(rows[0]["nid"], legacy_nid)
+
+            hits = db.search_fts(["troponin"], candidate_nids=[legacy_nid])
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0][0], legacy_nid)
+
+            # Upserting replaces in place cleanly using rowid = nid without duplicates
+            db.upsert_notes_content_batch([(legacy_nid, 1, 20, "h2", "updated biomarker d-dimer", "Cardio")])
+            self.assertEqual(db.search_fts(["troponin"]), [])
+            hits2 = db.search_fts(["biomarker"], candidate_nids=[legacy_nid])
+            self.assertEqual(len(hits2), 1)
+            self.assertEqual(hits2[0][0], legacy_nid)
+
+    def test_concurrent_sqlite_reads_and_writes_no_database_locked(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "concurrent.db")
+            SearchDatabase(db_path)
+            errors = []
+
+            def writer_text(tid: int):
+                try:
+                    db = SearchDatabase(db_path)
+                    for step in range(8):
+                        nid = tid * 100 + step
+                        db.upsert_notes_content_batch(
+                            [(nid, 1, 10 + step, f"h{nid}", f"Concurrent note {nid} troponin", "Tag")]
+                        )
+                        db.update_notes_mod_batch([(nid, 100 + step)])
+                except Exception as exc:
+                    errors.append(exc)
+
+            def writer_embed(tid: int):
+                try:
+                    db = SearchDatabase(db_path)
+                    for step in range(8):
+                        nid = tid * 100 + step
+                        db.save_embeddings_batch([(nid, "m1", f"h{nid}", 3, [1.0, 0.0, 0.0])])
+                        db.count_embeddings_for_notes([nid], "m1")
+                        db.search_fts(["troponin"])
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=writer_text, args=(1,)),
+                threading.Thread(target=writer_text, args=(2,)),
+                threading.Thread(target=writer_embed, args=(1,)),
+                threading.Thread(target=writer_embed, args=(2,)),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertEqual(errors, [])
+            final_db = SearchDatabase(db_path)
+            self.assertEqual(final_db.count_embeddings_for_notes([100 + i for i in range(8)], "m1"), 8)
+            self.assertEqual(final_db.count_embeddings_for_notes([200 + i for i in range(8)], "m1"), 8)
+
+    def test_concurrent_indexing_serializes_and_index_dialog_guards_active_run(self):
+        import threading
+        from ankihub_searcher.indexer import (
+            DeckIndexer,
+            _ACTIVE_INDEXING_PATHS,
+            _INDEXING_LOCKS_GUARD,
+            _get_indexing_lock,
+            _indexing_lock_key,
+            is_indexing_active,
+        )
+        from ankihub_searcher.ui.main_dialog import IndexDialog, QMessageBox
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "guarded.db")
+            col = MockAnkiCol()
+            col.find_notes = MagicMock(return_value=[801])
+
+            cfg = ConfigManager(
+                selected_decks=["AnKing Step Deck"],
+                embed_provider="lm_studio",
+                embed_model="qwen-test",
+            )
+
+            # Part A: IndexDialog rejects starting while an indexing run is active for the same DB
+            dlg = IndexDialog.__new__(IndexDialog)
+            dlg.col = col
+            dlg.config = cfg
+            dlg.storage = SearchDatabase(db_path)
+            dlg.indexer = DeckIndexer(cfg, dlg.storage, MagicMock())
+            dlg.combo_query = MagicMock()
+            dlg.combo_query.currentText.return_value = '"deck:AnKing Step Deck"'
+
+            lock_key = _indexing_lock_key(db_path)
+            info_popups = []
+            with _INDEXING_LOCKS_GUARD:
+                _ACTIVE_INDEXING_PATHS.add(lock_key)
+            try:
+                self.assertTrue(is_indexing_active(db_path))
+                with patch.object(
+                    QMessageBox, "information", side_effect=lambda p, t, m: info_popups.append((t, m))
+                ), patch("ankihub_searcher.ui.main_dialog.IndexWorker") as mock_worker_cls:
+                    dlg._start_indexing()
+                    mock_worker_cls.assert_not_called()
+            finally:
+                with _INDEXING_LOCKS_GUARD:
+                    _ACTIVE_INDEXING_PATHS.discard(lock_key)
+
+            self.assertEqual(len(info_popups), 1)
+            self.assertIn("già in corso", info_popups[0][0])
+
+            # Part B: Two concurrent index_selected_decks calls serialize and compute embeddings only once
+            embed_calls = []
+            entered_embed = threading.Event()
+
+            def slow_embeddings(texts, **kwargs):
+                embed_calls.append(list(texts))
+                entered_embed.set()
+                time.sleep(0.08)
+                return [[1.0, 0.0] for _ in texts]
+
+            ai1 = MagicMock()
+            ai1.get_embeddings.side_effect = slow_embeddings
+            ai2 = MagicMock()
+            ai2.get_embeddings.side_effect = slow_embeddings
+
+            precomputed = ({801: (100, "hash801")}, {801: (1, 100, "hash801", "Atrial fibrillation", "Cardio")})
+            results = []
+            errors = []
+
+            def run_idx(ai):
+                try:
+                    db = SearchDatabase(db_path)
+                    idx = DeckIndexer(cfg, db, ai)
+                    results.append(idx.index_selected_decks(col, precomputed_notes_data=precomputed))
+                except Exception as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=run_idx, args=(ai1,))
+            t1.start()
+            self.assertTrue(entered_embed.wait(timeout=2.0))
+            t2 = threading.Thread(target=run_idx, args=(ai2,))
+            t2.start()
+            t1.join()
+            t2.join()
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), 2)
+            self.assertEqual(len(embed_calls), 1)
+            self.assertEqual(sorted(r["embeddings_indexed"] for r in results), [0, 1])
+            col.conn.close()

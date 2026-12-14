@@ -315,8 +315,11 @@ class SearchBatchWorker(QThread):
             def _check_cancel() -> bool:
                 return self._is_cancelled
 
+            idx_budget = max(1, total_steps // 10)
+
             def _on_idx_progress(cur: int, tot: int, msg: str) -> None:
-                emit_prog(0, f"[Verifica Indice] {msg}")
+                val = min(idx_budget, int((cur / tot) * idx_budget)) if tot > 0 else 0
+                emit_prog(val, f"[Verifica Indice] {msg}")
 
             idx_res = indexer.index_selected_decks(
                 col=self.col,

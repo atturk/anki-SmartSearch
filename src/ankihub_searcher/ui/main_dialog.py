@@ -228,13 +228,13 @@ from ..deck_ops import (
     resolve_notes_to_cards,
     rollback_search_batch_op,
 )
-from ..indexer import DeckIndexer, collect_presearch_data
+from ..indexer import DeckIndexer, collect_presearch_data, is_indexing_active
 from ..search_pipeline import ExtractedConcept, SmartSearchPipeline
 from ..storage import SearchDatabase
 from ..text_utils import parse_markdown_units
 from .worker import IndexWorker, RollbackWorker, SearchBatchWorker
 
-CURRENT_VERSION = "0.6.2"
+CURRENT_VERSION = "0.6.3"
 
 # Strong references to active background SearchBatchWorker instances so they are not
 # garbage-collected after SearchDialog closes.
@@ -1647,6 +1647,15 @@ class IndexDialog(QDialog):
 
     def _start_indexing(self) -> None:
         if not self.col:
+            return
+
+        if is_indexing_active(self.storage.db_path):
+            QMessageBox.information(
+                self,
+                "Indicizzazione già in corso",
+                "È già attiva un'indicizzazione in background (ad esempio da una ricerca). "
+                "Attendi il completamento prima di avviarne un'altra.",
+            )
             return
 
         query = self.combo_query.currentText().strip()
