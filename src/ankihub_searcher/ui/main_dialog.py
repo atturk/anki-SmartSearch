@@ -234,7 +234,7 @@ from ..storage import SearchDatabase
 from ..text_utils import parse_markdown_units
 from .worker import IndexWorker, RollbackWorker, SearchBatchWorker
 
-CURRENT_VERSION = "0.7.0"
+CURRENT_VERSION = "0.7.1"
 
 # Strong references to active background SearchBatchWorker instances so they are not
 # garbage-collected after SearchDialog closes.

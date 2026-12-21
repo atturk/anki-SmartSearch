@@ -1480,20 +1480,25 @@ class SearchDatabase:
 
     def export_database(self, target_file_path: str) -> None:
         """Safely exports the entire SQLite database to a target file."""
-        os.makedirs(os.path.dirname(os.path.abspath(target_file_path)), exist_ok=True)
-        if os.path.exists(target_file_path):
-            os.remove(target_file_path)
+        abs_target = os.path.abspath(target_file_path)
+        if self.db_path != ":memory:" and abs_target == os.path.abspath(self.db_path):
+            raise ValueError("Il file di destinazione non può coincidere con il database attivo.")
+        os.makedirs(os.path.dirname(abs_target), exist_ok=True)
+        if os.path.exists(abs_target):
+            os.remove(abs_target)
         with self._get_connection() as src_conn:
-            dst_conn = sqlite3.connect(target_file_path)
+            dst_conn = sqlite3.connect(abs_target)
             try:
                 src_conn.backup(dst_conn)
             finally:
                 dst_conn.close()
 
     def import_database(self, source_file_path: str) -> Dict[str, int]:
-        """Imports and merges notes and embeddings from an external database."""
+        """Imports and merges notes, embeddings, and keyword translations from an external database."""
         if not os.path.exists(source_file_path):
             raise FileNotFoundError(f"Source file not found: {source_file_path}")
+        if self.db_path != ":memory:" and os.path.abspath(source_file_path) == os.path.abspath(self.db_path):
+            raise ValueError("Il file sorgente non può coincidere con il database attivo.")
 
         with self._write_lock:
             with self._get_connection() as conn:
@@ -1503,6 +1508,7 @@ class SearchDatabase:
                         """
                         INSERT INTO notes_content (nid, mid, note_mod, content_hash, clean_text, clean_tags)
                         SELECT nid, mid, note_mod, content_hash, clean_text, clean_tags FROM src_db.notes_content
+                        WHERE true
                         ON CONFLICT(nid) DO UPDATE SET
                             mid=excluded.mid,
                             note_mod=excluded.note_mod,
@@ -1511,7 +1517,7 @@ class SearchDatabase:
                             clean_tags=excluded.clean_tags
                         """
                     )
-                    notes_imported = cur.rowcount
+                    notes_imported = max(0, cur.rowcount)
 
                     conn.execute("DELETE FROM notes_fts WHERE rowid IN (SELECT nid FROM src_db.notes_content)")
                     conn.execute(
@@ -1525,15 +1531,43 @@ class SearchDatabase:
                         """
                         INSERT INTO note_embeddings (nid, model_id, content_hash, dim, vector_blob)
                         SELECT nid, model_id, content_hash, dim, vector_blob FROM src_db.note_embeddings
+                        WHERE true
                         ON CONFLICT(nid, model_id) DO UPDATE SET
                             content_hash=excluded.content_hash,
                             dim=excluded.dim,
                             vector_blob=excluded.vector_blob
                         """
                     )
-                    embeddings_imported = cur_emb.rowcount
+                    embeddings_imported = max(0, cur_emb.rowcount)
+
+                    has_kw_cache = (
+                        conn.execute(
+                            "SELECT 1 FROM src_db.sqlite_master "
+                            "WHERE type = 'table' AND name = 'keyword_translations_cache'"
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_kw_cache:
+                        conn.execute(
+                            """
+                            INSERT INTO keyword_translations_cache (
+                                src_kw_norm, context_key, chat_model, translated_en, updated_at
+                            )
+                            SELECT src_kw_norm, context_key, chat_model, translated_en, updated_at
+                            FROM src_db.keyword_translations_cache
+                            WHERE true
+                            ON CONFLICT(src_kw_norm, context_key, chat_model) DO UPDATE SET
+                                translated_en=excluded.translated_en,
+                                updated_at=excluded.updated_at
+                            WHERE excluded.updated_at >= keyword_translations_cache.updated_at
+                            """
+                        )
+
                     conn.commit()
                     res_dict = {"notes_imported": notes_imported, "embeddings_imported": embeddings_imported}
+                except Exception:
+                    conn.rollback()
+                    raise
                 finally:
                     conn.execute("DETACH DATABASE src_db")
         invalidate_embedding_cache(self.db_path)

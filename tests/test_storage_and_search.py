@@ -242,6 +242,117 @@ class TestStorageAndSearch(unittest.TestCase):
             self.assertIn(999, content)
             self.assertEqual(content[999]["clean_text"], "Migrated note")
 
+    def test_export_and_import_database_upsert_and_cache(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = os.path.join(tmp, "src.db")
+            export_path = os.path.join(tmp, "exported.db")
+            legacy_export_path = os.path.join(tmp, "legacy_exported.db")
+            dst_path = os.path.join(tmp, "dst.db")
+
+            model_id = "lm_studio::test-model"
+            src = SearchDatabase(src_path)
+            src.upsert_notes_content_batch(
+                [
+                    (1, 10, 200, "h1_new", "Cardiac shock updated text", "Cardio::Shock"),
+                    (2, 10, 201, "h2", "Acute pancreatitis diagnosis", "GI::Pancreas"),
+                ]
+            )
+            src.save_embeddings_batch(
+                [
+                    (1, model_id, "h1_new", 3, [0.0, 1.0, 0.0]),
+                    (2, model_id, "h2", 3, [0.0, 0.0, 1.0]),
+                ]
+            )
+            src.save_cached_keyword_translations(
+                [
+                    ("shock cardiogeno", "med", "chat-model", "cardiogenic shock"),
+                    ("pancreatite acuta", "med", "chat-model", "acute pancreatitis"),
+                ]
+            )
+            src.export_database(export_path)
+            self.assertTrue(os.path.exists(export_path))
+
+            # Destination with one overlapping nid (old values) and one disjoint nid
+            dst = SearchDatabase(dst_path)
+            dst.upsert_notes_content_batch(
+                [
+                    (1, 10, 100, "h1_old", "Obsoletealpha legacytext", "OldTag"),
+                    (3, 10, 105, "h3", "Disjoint preserved note", "KeepTag"),
+                ]
+            )
+            dst.save_embeddings_batch(
+                [
+                    (1, model_id, "h1_old", 3, [1.0, 0.0, 0.0]),
+                    (3, model_id, "h3", 3, [0.5, 0.5, 0.0]),
+                ]
+            )
+            dst.save_cached_keyword_translations(
+                [("shock cardiogeno", "med", "chat-model", "old translation")]
+            )
+            # Force existing destination translation timestamp to be strictly older so incoming wins
+            with sqlite3.connect(dst_path) as conn:
+                conn.execute(
+                    "UPDATE keyword_translations_cache SET updated_at = 1 "
+                    "WHERE src_kw_norm = ?",
+                    ("shock cardiogeno",),
+                )
+                conn.commit()
+
+            # Warm RAM caches before import
+            self.assertIn(1, dst.get_stored_notes_mod_map())
+            sims_before = dst.batch_cosine_similarity([1, 3], model_id, [1.0, 0.0, 0.0])
+            self.assertEqual(sims_before[0][0], 1)
+
+            # Same-path guards
+            with self.assertRaises(ValueError):
+                dst.import_database(dst_path)
+            with self.assertRaises(ValueError):
+                dst.export_database(dst_path)
+
+            # Import & merge
+            res = dst.import_database(export_path)
+            self.assertEqual(res["notes_imported"], 2)
+            self.assertEqual(res["embeddings_imported"], 2)
+
+            # Overlapping note updated & disjoint note preserved
+            content = dst.get_notes_content([1, 2, 3])
+            self.assertEqual(content[1]["clean_text"], "Cardiac shock updated text")
+            self.assertEqual(content[1]["note_mod"], 200)
+            self.assertEqual(content[2]["clean_text"], "Acute pancreatitis diagnosis")
+            self.assertEqual(content[3]["clean_text"], "Disjoint preserved note")
+
+            # FTS5 reflects updated text and removes obsolete text
+            old_hits = [nid for nid, _ in dst.search_fts(["Obsoletealpha"])]
+            new_hits = [nid for nid, _ in dst.search_fts(["updated"])]
+            panc_hits = [nid for nid, _ in dst.search_fts(["pancreatitis"])]
+            self.assertEqual(old_hits, [])
+            self.assertIn(1, new_hits)
+            self.assertIn(2, panc_hits)
+
+            # RAM embedding cache invalidated and new vector returned
+            sims_after = dst.batch_cosine_similarity([1, 2, 3], model_id, [0.0, 1.0, 0.0])
+            self.assertEqual(sims_after[0][0], 1)
+            self.assertGreater(sims_after[0][1], 0.99)
+
+            # Keyword translation cache merged and newer entry won
+            cached_kw = dst.get_cached_keyword_translations(
+                [("shock cardiogeno", "med"), ("pancreatite acuta", "med")],
+                "chat-model",
+            )
+            self.assertEqual(cached_kw[("shock cardiogeno", "med")], "cardiogenic shock")
+            self.assertEqual(cached_kw[("pancreatite acuta", "med")], "acute pancreatitis")
+
+            # Backward compatibility: older exported DB without keyword_translations_cache
+            src.export_database(legacy_export_path)
+            with sqlite3.connect(legacy_export_path) as conn:
+                conn.execute("DROP TABLE keyword_translations_cache")
+                conn.commit()
+            res_legacy = dst.import_database(legacy_export_path)
+            self.assertEqual(res_legacy["notes_imported"], 2)
+            self.assertEqual(res_legacy["embeddings_imported"], 2)
+
     # 2. Model Scoped Embedding Isolation
     def test_model_isolation_and_stats(self):
         model_1 = "provider::model_1"

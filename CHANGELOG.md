@@ -2,6 +2,12 @@
 
 All notable changes to **Smart Search (`anki-SmartSearch`)** are documented in this file.
 
+## [0.7.1] - 2026-12-21
+
+### Fix
+- **Fix `near "DO": syntax error` in `Importa / Unisci (.db)...`:** in `SearchDatabase.import_database` (`storage.py`) mancava la clausola `WHERE true` prima di `ON CONFLICT(...) DO UPDATE` dopo `SELECT ... FROM src_db...` sia su `notes_content` sia su `note_embeddings`, causando l'errore di sintassi SQLite durante l'importazione di un database esportato.
+- **Unione cache traduzioni e protezioni di sicurezza su export/import:** `import_database` ora unisce anche `keyword_translations_cache` (in modo retrocompatibile se la tabella non è presente in un `.db` esportato da versioni precedenti), esegue `rollback()` prima di `DETACH DATABASE` in caso di errore e impedisce di sovrascrivere o importare il database attivo su sé stesso (`ValueError`).
+
 ## [0.7.0] - 2026-12-14
 
 ### Novità e Performance
